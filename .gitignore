@@ -18,3 +18,6 @@ trainworld/data/
 # output of the browser checks, and the Python venv the pipeline expects at the repo root
 artifacts/
 venv/
+
+# written by `npm run wasm` (tools/corridor_file.mjs)
+trainworld/app/src/game/market-corridors.bin
