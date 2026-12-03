@@ -1,14 +1,16 @@
 // The roads a bus route follows (T-1465, notes/T-1445.md "Stage 2"). Between two clicked points the
-// route takes the shortest path over the basemap's zoom 14 roads and motorways (`roadGraph.ts`), counting road length
-// as it is and a one-way street only the way it runs; a leg with no such path is refused (T-2451: no road near a point, no path under the detour
+// route takes the quickest path over the basemap's zoom 14 roads and motorways (`roadGraph.ts`), counting road time
+// at the sim's bus speeds (`busSpeeds.ts`) and a one-way street only the way it runs; a leg with no such path is refused (T-2451: no road near a point, no path under the detour
 // cap, or too long to search), and the tool keeps it out of a route. The tiles are fetched here,
 // straight from the basemap's own tile server, because the map holds only the zoom it is showing; they
 // are kept decoded, and the graph is built from them as a leg needs.
 
 import type { Map as MlMap } from "maplibre-gl";
-import { EXTENT, MOTORWAY, RoadGraph, TRUNK, WORLD, gxOf, gyOf, joinRoads, latOf, lngOf, metresPerUnit, thin, thinFlagged, type Snap } from "./roadGraph";
+import { busSpeeds } from "./busSpeeds";
+import { BUSWAY, EXTENT, MOTORWAY, RoadGraph, TRUNK, WORLD, gxOf, gyOf, joinRoads, latOf, lngOf, metresPerUnit, thin, thinFlagged, type Snap } from "./roadGraph";
 import { DRIVE_CLASSES, PEDESTRIAN, decodeRoads, type RoadKeep, type RoadLines } from "./roadTiles";
 import { patientFetch } from "../workers/patientFetch";
+import { isRoutedTileJson, openMapTiles } from "./openMapTiles";
 
 /** The roads a bus or tram drives (T-3172: any road in the data): `DRIVE_CLASSES` (streets, service ways of
  * every kind, tracks, bus guideways), pedestrian streets, and motorways (T-2469: most long bridges and
@@ -30,6 +32,12 @@ export const busRoadFilter = (motorways = true): unknown[] => [
   ["in", ["get", "class"], ["literal", motorways ? [...DRIVE_CLASSES, "motorway"] : [...DRIVE_CLASSES]]],
   ["all", ["==", ["get", "class"], "path"], ["==", ["get", "subclass"], PEDESTRIAN]],
 ];
+
+/** T-3829: the roads a bus runs at highway speed (`RoadGraph.fastEdge`: trunk roads and motorways, their ramps
+ * too, which the tiles class as the road itself), as a MapLibre expression; every other road takes its speed from
+ * the place, not its class. */
+export const FAST_ROAD_CLASSES = ["trunk", "motorway"];
+export const fastRoadExpr = (): unknown[] => ["in", ["get", "class"], ["literal", FAST_ROAD_CLASSES]];
 
 /** `railRoad` as a MapLibre filter, for the hint over the roads rail may follow. */
 export const railRoadFilter = (): unknown[] => ["in", ["get", "class"], ["literal", [...RAIL_CLASSES, "motorway"]]];
@@ -57,6 +65,9 @@ const GRAPH_TILES = 220;
 const KEEP_TILES = 500;
 const PARALLEL = 8;
 const RETRY_MS = 15000;
+/** T-3378: a busway's end joins both ends of the nearest road piece within this, ground metres (a busway is drawn
+ * as track, with no snap to the streets) */
+const BUSWAY_JOIN_M = 60;
 
 export interface Pt {
   lng: number;
@@ -98,7 +109,7 @@ export async function roadTileTemplate(map: MlMap): Promise<string | null> {
     if (tiles?.length) return tiles[0];
     const url = live?.url ?? spec?.url;
     if (!url) return null;
-    const json = await (await patientFetch(url)).json();
+    const json = isRoutedTileJson(url) ? await openMapTiles(url) : await (await patientFetch(url)).json();
     return json.tiles?.[0] ?? null;
   } catch {
     return null;
@@ -115,6 +126,13 @@ export class BusRoads {
   private snaps = new Map<string, Snap | null>();
   private cachedVersion = -1;
   private notify = false;
+  /** T-4257: the sim's bus speeds are in the graph (or could not be loaded: roads then count by length) */
+  private speeds = false;
+  private speedsAsked = false;
+  /** T-3378: the busways, constructed and planned (lng, lat pairs flat, a line each), roads like any other here */
+  private busways: { key: string; lines: number[][] } = { key: "", lines: [] };
+  /** where the busways come from, asked before each search (none: no busways) */
+  buswaySource: (() => { key: string; lines: number[][] }) | null = null;
   /** the search's cost, for the check: calls, total and slowest, ms */
   stats = { legs: 0, ms: 0, max: 0, tiles: 0 };
 
@@ -176,6 +194,20 @@ export class BusRoads {
   /** Make sure the tiles over a grid box are loading or loaded; true when every one is in the graph.
    * A tile that failed counts as empty for `RETRY_MS`. */
   private need(x0: number, y0: number, x1: number, y1: number): boolean {
+    if (!this.speeds) {
+      if (this.speedsAsked) return false;
+      this.speedsAsked = true;
+      void busSpeeds().then((s) => {
+        if (s) this.graph.setBusSpeeds(...s);
+        this.speeds = true;
+        this.onLoad();
+      });
+      return false;
+    }
+    if (this.buswaySource) {
+      const b = this.buswaySource();
+      this.setBusways(b.key, b.lines);
+    }
     const tx0 = Math.floor(x0 / EXTENT), tx1 = Math.floor(x1 / EXTENT), ty0 = Math.floor(y0 / EXTENT), ty1 = Math.floor(y1 / EXTENT);
     const keys: number[] = [];
     let all = true;
@@ -200,9 +232,60 @@ export class BusRoads {
     }
     for (const k of missing) {
       const t = this.tiles.get(k);
-      this.graph.addTile(Math.floor(k / 16384), k % 16384, t && t !== "loading" && t.rl ? t.rl : { extent: EXTENT, lines: [] });
+      this.graph.addTile(Math.floor(k / 16384), k % 16384, this.withBusways(Math.floor(k / 16384), k % 16384, t && t !== "loading" && t.rl ? t.rl : { extent: EXTENT, lines: [] }));
     }
     return true;
+  }
+
+  /** T-3378: the busways a route may follow; the graph is built again when they change. */
+  setBusways(key: string, lines: number[][]) {
+    if (key === this.busways.key) return;
+    this.busways = { key, lines };
+    this.graph.clear();
+  }
+
+  /** A tile's roads with the busways over it, each end of a busway joined to the nearest road piece (not a motorway)
+   * within `BUSWAY_JOIN_M` by a short road to each of its ends. */
+  private withBusways(tx: number, ty: number, rl: RoadLines): RoadLines {
+    if (!this.busways.lines.length) return rl;
+    const ext = rl.extent, k = ext / EXTENT, ox = tx * EXTENT, oy = ty * EXTENT, pad = 0.05 * ext;
+    const lines = [...rl.lines], weights = rl.weights ? [...rl.weights] : rl.lines.map(() => 1), levels = rl.levels ? [...rl.levels] : undefined, ways = rl.ways ? [...rl.ways] : undefined;
+    const add = (pts: number[], weight = 1) => {
+      lines.push(Int32Array.from(pts));
+      weights.push(weight);
+      levels?.push(0);
+      ways?.push(0);
+    };
+    const inside = (x: number, y: number, m = 0) => x >= -m && x <= ext + m && y >= -m && y <= ext + m;
+    for (const ll of this.busways.lines) {
+      const g: number[] = [];
+      for (let i = 0; i + 1 < ll.length; i += 2) g.push(Math.round((gxOf(ll[i]) - ox) * k), Math.round((gyOf(ll[i + 1]) - oy) * k));
+      let near = false;
+      for (let i = 0; i + 1 < g.length; i += 2) if (inside(g[i], g[i + 1], pad)) near = true;
+      if (!near || g.length < 4) continue;
+      add(g, BUSWAY);
+      for (const end of [0, g.length - 2]) {
+        const x = g[end], y = g[end + 1];
+        if (!inside(x, y)) continue;
+        const mpu = metresPerUnit(oy + y / k) / k;
+        let best = BUSWAY_JOIN_M / mpu, at: number[] | null = null;
+        rl.lines.forEach((line, li) => {
+          if ((rl.weights?.[li] ?? 1) >= MOTORWAY) return;
+          for (let i = 2; i + 1 < line.length; i += 2) {
+            const ax = line[i - 2], ay = line[i - 1], dx = line[i] - ax, dy = line[i + 1] - ay, l2 = dx * dx + dy * dy;
+            const t = l2 > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+            const d = Math.hypot(ax + t * dx - x, ay + t * dy - y);
+            if (d < best) (best = d), (at = [ax, ay, line[i], line[i + 1]]);
+          }
+        });
+        if (at) {
+          const a = at as number[];
+          add([x, y, a[0], a[1]]);
+          add([x, y, a[2], a[3]]);
+        }
+      }
+    }
+    return { ...rl, lines, weights, levels, ways };
   }
 
   private fresh() {
@@ -294,6 +377,18 @@ export class BusRoads {
     const pts = thin(path.pts, 1 / mpu), ll: number[] = [];
     for (let i = 0; i < pts.length; i += 2) ll.push(lngOf(pts[i]), latOf(pts[i + 1]));
     return { pts: ll, road: true, ready: true, m: path.m, turns: path.turns, states: path.states, ms };
+  }
+
+  /** T-3378: the road a BRT station placed by `p` stands beside: the nearest road within `m` ground metres (a
+   * motorway counted further off, as for a click), as its nearest point and a point 10 m along it; null where there
+   * is none, undefined while the tiles load. */
+  kerb(p: Pt, m: number): { at: Pt; along: Pt } | null | undefined {
+    if (!this.look(p)) return undefined;
+    this.fresh();
+    const x = gxOf(p.lng), y = gyOf(p.lat), mpu = metresPerUnit(y), g = this.graph, s = g.snap(x, y, m / mpu);
+    if (!s) return null;
+    const ux = g.gx[g.eb[s.edge]] - g.gx[g.ea[s.edge]], uy = g.gy[g.eb[s.edge]] - g.gy[g.ea[s.edge]], k = 10 / mpu / (Math.hypot(ux, uy) || 1);
+    return { at: { lng: lngOf(s.x), lat: latOf(s.y) }, along: { lng: lngOf(s.x + ux * k), lat: latOf(s.y + uy * k) } };
   }
 
   /** A road within `SNAP_M` of a point: true or false, null while the tiles load. */

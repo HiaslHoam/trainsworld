@@ -50,6 +50,42 @@ fn network(api: &mut IntercityApi, freq: f32, slow: f32) {
     api.set_network(&xy, &n, &stops, &times, &[12., 12., 12., freq, freq, freq, 12., 12., 12.], &[4., 4., 4.]).unwrap();
     api.set_fares(0., 0., &[1., 0., 0., 1., 59., 59., 0., 0., 59., 59., 1., 0., 0., 1.]).unwrap();
 }
+/// T-3928: no trip of the market is skipped on the small fixture, in any period. (Every intercity test also fails on a
+/// skip: `kernel::note_dropped` panics in a test build unless the test sets `KNOWN_DROPS`.)
+#[test]
+fn no_intercity_trips_are_skipped() {
+    let mut a = api();
+    network(&mut a, 6., 1.);
+    for q in 0..PERIODS {
+        assert!(a.solve(q));
+        assert_eq!(a.dropped(q), 0.0, "period {q}");
+        assert!(a.entries(q).iter().sum::<f32>() > 0.0, "period {q} has no trips to lose");
+    }
+}
+/// T-3928: trips whose route costs are known but whose destination has no strategy are counted in `dropped`, and
+/// the log names the stations and adds up to it. (A search that reached no station gives the trips no route, so the
+/// pass never takes them: the case is made by lending the unsearched table the full table's route costs.)
+#[test]
+fn intercity_trips_towards_an_unsearched_station_are_counted() {
+    let mut a = api();
+    network(&mut a, 6., 1.);
+    assert!(a.solve(1));
+    let per = a.per(1).unwrap();
+    let (g, p, ix) = (&per.g, &per.p, &per.xi);
+    let full = skims_for(g, p, &a.want);
+    let all = a.want.len();
+    assert!(all > 1);
+    let mut part = skims_for(g, p, &(0..all).map(|i| i == 0).collect::<Vec<_>>());
+    part.r = full.r.clone();
+    KNOWN_DROPS.with(|k| k.set(true));
+    DROP_LOG.with(|l| l.borrow_mut().clear());
+    let pass = a.pass_on(g, p, 1, &part, ix);
+    let logged: f64 = DROP_LOG.with(|l| l.borrow().iter().map(|e| e.1).sum());
+    assert!(pass.loads.dropped > 0.0, "nothing counted");
+    assert!((pass.loads.dropped - logged).abs() <= 1e-3 * logged, "counted {}, logged {logged}", pass.loads.dropped);
+    assert!(DROP_LOG.with(|l| l.borrow().iter().all(|e| e.0 != 0)), "station 0 was searched");
+    assert_eq!(a.pass_on(g, p, 1, &full, ix).loads.dropped, 0.0);
+}
 #[test]
 fn intercity_market_is_symmetric_and_conserved() {
     let a = api();
@@ -122,7 +158,7 @@ fn summary_is_the_table(a: &IntercityApi) -> f64 {
     let s = a.table_summary(np as u32);
     assert_eq!(s[0] as usize, rows.len());
     let step = |x: f32| if x.is_nan() { f64::NAN } else { ((x as f64).clamp(0., 1.) * 65534.).round() / 65534. };
-    let mut want = vec![0f64; 5 * np];
+    let mut want = vec![0f64; 6 * np];
     for j in 0..rows.len() {
         let (x, y) = (rp[2 * j] as usize, rp[2 * j + 1] as usize);
         if x == y {
@@ -131,9 +167,10 @@ fn summary_is_the_table(a: &IntercityApi) -> f64 {
             want[3 * np + 2 * x + 1] = rc.get(j).copied().unwrap_or(0.);
             continue;
         }
+        let c = rc.get(j).copied().unwrap_or(0.);
         for p in [x, y] {
             want[3 * p] += rt[j];
-            want[3 * p + 1] += rc.get(j).copied().unwrap_or(0.);
+            want[3 * p + 1] += c;
             want[3 * p + 2] += rt[j] * step(rm[2 * j]);
         }
     }
@@ -288,7 +325,7 @@ fn markets_beside_split_by_network_and_pairs_need_track() {
         assert!(b.iter().any(|v| *v > 0.) == (m == 2));
     }
 }
-fn solve_all(a: &mut IntercityApi) {
+pub(super) fn solve_all(a: &mut IntercityApi) {
     for q in 0..PERIODS {
         assert!(a.solve(q));
     }
@@ -547,7 +584,7 @@ fn rides_nest_with_walks() {
 #[test]
 fn another_station_never_makes_rail_dearer() {
     let inf = f32::INFINITY;
-    let sk = Skims { s: 3, n: 3, r: vec![0., inf, 30., inf, 0., 45., inf, inf, 0.], walk: vec![], walk_max: vec![], slot: vec![], next: vec![], board: vec![], order: vec![], change: vec![], entry: vec![], start: vec![] };
+    let sk = Skims { s: 3, n: 3, r: vec![0., inf, 30., inf, 0., 45., inf, inf, 0.], walk: vec![], walk_max: vec![], slot: vec![], next: vec![], board: vec![], order: vec![], change: vec![], entry: vec![], start: vec![], share: vec![], entry_dep: vec![], entries: true };
     let p = Params::default();
     let theta = p.band_unsoftened(p.n_bands() - 1);
     let list = |walks: &[(usize, f32)]| {
@@ -616,7 +653,7 @@ fn zone_distances_are_on_the_ground_when_the_pack_names_its_frame() {
 
 // ---- T-377: the world market
 
-const RULE: &str = r#"{"R":0.107,"A":2.37,"onset_km":[25,50],"d0_km":25,"eps":0.7,"G":0.703,"D1_km":171.2,"TH":0.75,"eps_t":1.0,"THo":0.503,"tail_onset_km":[300,700],"border_eps":1.503,"u_mean_us":1.2413,"u_ref_people":100000,"border":0.26,"y_us":76931.3,"Rt":0.00473,"near_km":250,"min_trips":0.01}"#;
+pub(super) const RULE: &str = r#"{"R":0.107,"A":2.37,"onset_km":[25,50],"d0_km":25,"eps":0.7,"G":0.703,"D1_km":171.2,"TH":0.75,"eps_t":1.0,"THo":0.503,"tail_onset_km":[300,700],"border_eps":1.503,"u_mean_us":1.2413,"u_ref_people":100000,"border":0.26,"y_us":76931.3,"Rt":0.00473,"near_km":250,"min_trips":0.01}"#;
 /// A place's pack: sites at (km east, km north, people, jobs) of its own equirect origin, each
 /// 6 km square a zone, made-up normalisers.
 fn zpack(place: usize, (lon0, lat0): (f64, f64), country: &str, inc: f64, road: i64, sites: &[(f64, f64, f64, f64)]) -> String {
@@ -645,7 +682,7 @@ fn zpack(place: usize, (lon0, lat0): (f64, f64), country: &str, inc: f64, road: 
 }
 /// Four places: 0 and 1 near each other (100 km) in one country, 2 far (about 800 km) in
 /// another, 3 near 0 but across the sea (another landmass).
-fn world_packs() -> Vec<String> {
+pub(super) fn world_packs() -> Vec<String> {
     vec![
         zpack(0, (0., 50.), "AA", 1.0, 0, &[(0., 0., 300000., 200000.), (10., 0., 100000., 30000.), (40., 5., 50000., 10000.)]),
         zpack(1, (1.4, 50.), "AA", 1.0, 0, &[(0., 0., 200000., 90000.), (8., 3., 40000., 20000.)]),
@@ -653,11 +690,11 @@ fn world_packs() -> Vec<String> {
         zpack(3, (0., 49.), "AA", 1.0, 7, &[(0., 0., 80000., 30000.)]),
     ]
 }
-fn composition(packs: &[String], rows: Option<&str>) -> String {
+pub(super) fn composition(packs: &[String], rows: Option<&str>) -> String {
     let rows = rows.map_or(String::new(), |r| format!(r#","rows":{r}"#));
     format!(r#"{{"world":{{"frame":{{"kind":"equirect","lon":0,"lat":50}},"rule":{RULE},"places":5{rows}}},"zones":[{}]}}"#, packs.join(","))
 }
-fn rows_json(packs: &[String]) -> String {
+pub(super) fn rows_json(packs: &[String]) -> String {
     serde_json::to_string(&world_rows(&composition(packs, None)).unwrap()).unwrap()
 }
 #[test]
@@ -796,7 +833,7 @@ fn world_lines(a: &mut IntercityApi, with_far: bool, across_sea: bool) {
     a.set_fares(2., 0.1, &vec![20.; k]).unwrap();
 }
 #[test]
-fn world_market_serves_zones_in_every_frame_and_no_car_keeps_trips_fixed() {
+fn world_market_serves_zones_in_every_frame_and_across_the_sea() {
     let packs = world_packs();
     let rows = rows_json(&packs);
     let mut a = IntercityApi::new(&composition(&packs, Some(&rows))).unwrap();
@@ -805,18 +842,19 @@ fn world_market_serves_zones_in_every_frame_and_no_car_keeps_trips_fixed() {
     let m = a.m.clone();
     let served_places: std::collections::BTreeSet<usize> = a.served.iter().map(|&z| m.zones[z].place).collect();
     assert_eq!(served_places.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3], "each frame's zones are reached");
-    // pairs: 0-1 joined by track; 2 apart (no track); 3 joined by track but across the sea (no car)
+    // pairs: 0-1 joined by track; 2 apart (no track); 3 joined by track across the sea (no car,
+    // T-2216: rail its only way)
     for p in &a.pairs {
         let (i, j) = (m.zones[p.a as usize].place, m.zones[p.b as usize].place);
         assert!(i != 2 && j != 2, "no track to place 2");
-        assert!((i == 3) == (j == 3), "no pair across the sea: {i}-{j}");
     }
     assert!(a.pairs.iter().any(|p| m.zones[p.a as usize].place == 0 && m.zones[p.b as usize].place == 1));
+    assert!(a.pairs.iter().any(|p| m.zones[p.a as usize].place == 3 && m.zones[p.b as usize].place == 0));
     let rail: f64 = (0..PERIODS).map(|q| a.summary(q)[2]).sum();
     assert!(rail > 0.);
-    // a selection in place 3: all its trips to place 0 are shown, none by rail
+    // a selection in place 3: all its trips to place 0 are shown, some by rail
     let sel = a.selection_flows(3, &[0., 0.], &[1.]);
-    assert!(sel[1] > 0. && sel[2] == 0., "{:?}", &sel[..9]);
+    assert!(sel[1] > 0. && sel[2] > 0., "{:?}", &sel[..9]);
     // the far place: all of place 0's trips there, none by rail; its zones in the zone block
     let s0 = a.selection_flows(0, &[0., 0.], &[1.]);
     assert!(s0[1 + 8 * 2] > 0. && s0[2 + 8 * 2] == 0.);
@@ -1124,11 +1162,11 @@ fn zone_legs_add_up_to_a_whole_place_selection() {
     // only the outings: place 0's homes and place 1's activities each count them once
     let q = 1;
     let v = a.everyday_place_legs(q);
-    let by: HashMap<usize, Vec<f64>> = v.chunks_exact(5).map(|c| (c[0] as usize, c[1..].to_vec())).collect();
+    let by: HashMap<usize, Vec<f64>> = v.chunks_exact(7).map(|c| (c[0] as usize, c[1..].to_vec())).collect();
     let s = a.part_summary(q);
     let total: f64 = by.values().map(|c| c[0]).sum();
     assert!((total - 2. * s[4]).abs() <= 1e-6 * s[4], "{total} {}", s[4]);
-    assert!(by.values().all(|c| c[1] <= c[0] && c[2] <= c[3] + 1e-9));
+    assert!(by.values().all(|c| c[1] <= c[0] && c[2] <= c[3] + 1e-9 && c[4] <= c[0] + 1e-9 && c[5] <= c[4] + 1e-9));
 }
 #[test]
 fn places_not_open_answer_by_place() {
@@ -1771,6 +1809,18 @@ fn fare_factors_weigh_trips_by_their_origin() {
     let cheap = figures(&mut api);
     assert!(cheap.0 > base.0 && cheap.1 > base.1, "{cheap:?} against {base:?}");
     assert!(api.set_fare_factors(r#"{"JP": 0}"#).is_err());
+    // T-3766: a place's own factor stands where its country's would: both zones at 2 are the country at 2, both at 1
+    // over a country at 2 the base, one of them alone at 2 in between
+    api.set_fare_factors_by("{}", r#"{"tyo": 2, "gnm": 2}"#).unwrap();
+    let f = figures(&mut api);
+    assert_eq!((f.0.to_bits(), f.1.to_bits()), (dear.0.to_bits(), dear.1.to_bits()));
+    api.set_fare_factors_by(r#"{"JP": 2}"#, r#"{"tyo": 1, "gnm": 1}"#).unwrap();
+    let f = figures(&mut api);
+    assert_eq!((f.0.to_bits(), f.1.to_bits()), (base.0.to_bits(), base.1.to_bits()));
+    api.set_fare_factors_by("{}", r#"{"gnm": 2}"#).unwrap();
+    let f = figures(&mut api);
+    assert!(f.0 < base.0 && f.0 > dear.0, "{f:?} between {dear:?} and {base:?}");
+    assert!(api.set_fare_factors_by("{}", r#"{"tyo": 0}"#).is_err());
     // T-1300: the rail trips' fare sensitivity is what a dearer base fare does (it moves no route),
     // with a fare factor too; on the base and rate's line, since a bent curve sets every fare itself
     api.set_fare_curve(&[]).unwrap();
@@ -1910,7 +1960,7 @@ pub(crate) fn real_world(root: &str, ids: Option<&[&str]>) -> String {
 fn regional_station_pairs_take_the_local_scale() {
     // stations 0 and 1 near the home, 2 at work: 0 -> 2 costs 30, 1 -> 2 costs 33
     let inf = f32::INFINITY;
-    let sk = Skims { s: 3, n: 3, r: vec![0., inf, 30., inf, 0., 33., inf, inf, 0.], walk: vec![], walk_max: vec![], slot: vec![], next: vec![], board: vec![], order: vec![], change: vec![], entry: vec![], start: vec![] };
+    let sk = Skims { s: 3, n: 3, r: vec![0., inf, 30., inf, 0., 33., inf, inf, 0.], walk: vec![], walk_max: vec![], slot: vec![], next: vec![], board: vec![], order: vec![], change: vec![], entry: vec![], start: vec![], share: vec![], entry_dep: vec![], entries: true };
     let p = Params::default();
     // a pair whose car takes 60 perceived minutes, past 12 km: the band's scale, not softened
     let th = p.soften(p.band_unsoftened(p.band_of_d2(20e3 * 20e3)), 60.);
@@ -2966,4 +3016,56 @@ fn long_trip_pull_by_destination_excess() {
     assert!(on.m.cw.daily > none.m.cw.daily);
     // a bad rule does not open
     assert!(IntercityApi::new(&with(&pull.replace("[50,150]", "[150,50]"), None)).is_err());
+}
+/// T-3919: the market, given the tram flags as the worker gives every population, holds a tram as the commutes do
+/// (`DemandApi::set_network`): three quarters of a car a section, and its stops tram stops, so a cell walks to at
+/// most `TRAM_SLOTS` of them. Without the flags it would hold the tram as a train, and its riders differ.
+#[test]
+fn longer_trips_see_the_tram_lines_as_commutes_do() {
+    use crate::demand::kernel::TRAM_SLOTS;
+    // a tram from place 0, with stops every 250 m on its way out, to place 1 120 km off, one an hour; a train
+    // from place 1 to place 2 between them
+    let mut xy = vec![];
+    for k in 0..6 {
+        xy.extend([250. * k as f32, 0.]);
+    }
+    xy.extend([120000., 0., 60000., 0.]);
+    let (n, stops) = ([7, 2], [0, 1, 2, 3, 4, 5, 6, 6, 7]);
+    let mut times = vec![];
+    for (len, sec) in [(7, 600.), (2, 1800.)] {
+        let mut t = vec![0f32; 6 * len];
+        for lev in 0..3 {
+            for k in 0..len - 1 {
+                t[lev * len + k] = sec;
+                t[(3 + lev) * len + k + 1] = sec;
+            }
+        }
+        times.extend(t);
+    }
+    let open = |tram: bool| {
+        let mut a = api();
+        if tram {
+            a.set_tram_lines(&[1, 0]);
+        }
+        a.set_network(&xy, &n, &stops, &times, &[1., 1., 1., 6., 6., 6.], &[4., 4.]).unwrap();
+        a.set_fares(0., 0., &[0.; 18]).unwrap();
+        a
+    };
+    let (mut a, mut plain) = (open(true), open(false));
+    let svc = a.svc.as_ref().unwrap();
+    assert_eq!(svc.cars, vec![3., 4.], "the market's tram: three quarters of a car a section");
+    assert_eq!(svc.st_tram, vec![true, true, true, true, true, true, false, false], "the stations only the tram serves");
+    // the cell at place 0 walks to the three nearest of its six tram stops, as a commute's would
+    let near = |a: &IntercityApi| {
+        let z = a.m.cell_zone[0];
+        let mut v: Vec<usize> = a.access[z].iter().map(|&(s, _)| s).filter(|&s| s < 6).collect();
+        v.sort_unstable();
+        v
+    };
+    assert!(near(&a).len() <= TRAM_SLOTS && near(&plain).len() > TRAM_SLOTS, "tram stops reached: {:?} with the flags, {:?} without", near(&a), near(&plain));
+    assert!(a.solve(0) && plain.solve(0));
+    // the tram's route nodes are the first 14 of 18, two a stop
+    let on = |b: Vec<f32>| { assert_eq!(b.len(), 18); b[..14].iter().sum::<f32>() };
+    let (with, without) = (on(a.board(0)), on(plain.board(0)));
+    assert!(with > 0. && (with - without).abs() > 1e-3 * without, "tram riders {with} with the flags, {without} without");
 }

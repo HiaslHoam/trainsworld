@@ -26,7 +26,11 @@ station buildings and T-2278's parking by income). The full rules are in demand.
 - **Everyday trips.** Errands, visits, school, university, medical, airports. How often people make
   them comes from each country's travel survey. How far they go is one rule for the whole world:
   the chance of going somewhere halves about every 0.7 km for errands and visits, 1.0 km for
-  school, 1.4 km for medical, 2.4 km for university and 14 km for airports. Trips are
+  school, 1.4 km for medical, 2.4 km for university and 14 km for airports. Big airports reach
+  farther: from 10 million passengers a year (not counting those changing planes) their reach grows
+  with their passengers, to three times as far (42 km to halve) at 30 million, with trips from up to
+  150 km instead of 80 km, about as the UK's surveys show Heathrow, Gatwick, Stansted and Manchester
+  drawing. So Seoul goes to Incheon, 50 km off. Trips are
   kept short on purpose: real surveys have about half of everyday trips under 2 km, and short trips
   are the ones people walk. But one in five errands and visits goes into town instead: there each
   place counts by how much there is to visit times how tightly it is packed, and the chance halves
@@ -51,7 +55,8 @@ station buildings and T-2278's parking by income). The full rules are in demand.
   as if it were not there: a place right on the Guangzhou - Foshan line gets about a quarter of its
   visitors from the other side. Airport trips cross too: an airport in a county zone outside its
   city (Wuhan's, Istanbul's) takes its passengers from the city, up to the airport's published
-  passengers and never more. These come with the next rebuild of the data.
+  passengers and never more. These come with the next rebuild of the data, and so do a big
+  airport's trips from cities in other zones up to 150 km away (Suzhou to Pudong).
   A longer trip goes to a place by its people and jobs; in Japan, about 80 resort towns (Hakone,
   Atami, Kusatsu, Beppu and the like) also count 4 people for every visitor a day in their published
   tourism figures, so Tokyo's day trips and weekends away go to Hakone and Izu (Hakone about 9,100 a
@@ -107,7 +112,11 @@ There is no built-in liking for the train. Rail and the car are compared on time
 Islands no road reaches (Sado, Salamis, Hong Kong's outlying islands, Liberty Island) have no car and no walk off
 them: the player's ferry or train is the only way. It takes every such trip unless it costs over 3
 times a drive over a bridge that isn't there, and none past 4 times. The rest are "no route":
-counted in the totals, by no mode. Car ferries don't count as roads.
+counted in the totals, by no mode. Car ferries don't count as roads. The same goes for longer trips
+and commutes between places on two landmasses with no flight between them (Vancouver to Victoria,
+Singapore to Batam, Tenerife to Gran Canaria), and between an island and the rest of its own place
+(Sado and Niigata, Okinawa's outer islands and Naha, Aegina and Athens). People on such an island
+only reach stations on it. The city panel counts these trips as "No route" until a line carries them.
 
 ### By train
 
@@ -119,6 +128,22 @@ counted in the totals, by no mode. Car ferries don't count as roads.
 - Wait on the platform: half the time between trains, in plain minutes; at a station with a
   waiting room (a station upgrade the player buys) or inside a station building the player drew,
   each of those minutes counts 0.8, so a few more people take the train there.
+- Several lines to the same place (Anita, 2026-11-22): people turn up at a random time, each
+  line's next train somewhere in its own gap between trains. Three in four take whichever line gets
+  them to their stop first; the other one in four take the first train that comes, unless it is
+  sure to get there after the other line's latest. So an express every 36 minutes beside a local
+  every 23 that is 10 minutes slower takes 52% of the riders (59% of the first group). An express
+  every 40 beside a local every 10 that is 25 minutes slower leaves the local 41% (25% and 88%);
+  the local's share fades to nothing as it nears 40 minutes slower. Two lines every 10 minutes with the same ride but different stops or
+  platforms mean waiting a third of 10 minutes, not a quarter, since their trains aren't spread out
+  evenly.
+- Lines on the same track and the same stops (Anita, 2026-11-22, the 4 and 5 trains): the
+  timetable spaces them evenly, so for people disembarking at the same stop they are one line,
+  and two lines every 10 minutes mean waiting 2.5 minutes, people splitting by trains an hour. Where
+  one line skips a stop (the 4 beside the 6), stops at its own platform, or is a bus, they stay
+  separate as above. On a shared trunk that splits into branches, people going past the split
+  wait for their own branch's train at their own station (Anita, 2026-11-23): nobody rides the
+  other branch's train to the split to change there, since their own runs right behind it.
 - No train for hours: people differ in how long they would wait for the next train rather than go
   another way, from half an hour to 6 hours (half of them up to about 1 hour 45). At each stop and
   time of day the game works out what share of that period's riders have a train coming within
@@ -130,17 +155,25 @@ counted in the totals, by no mode. Car ferries don't count as roads.
 - Ride: 1 a minute, stretched once the train is 70% full: at 100% (160 a car) a minute counts 3,
   at 120% 5.4, at 150% (240 a car, as packed as a train gets) 10.8. Below 70% nobody minds the
   crowd.
+- Boarding: 2 minutes at the first train or tram of a trip, and 2 at the last one, at any station
+  (Anita, 2026-11-20), but not at a tram stop on the street (Anita, 2026-11-22). Nothing on a bus
+  or ferry, or at a change (which has its own 2 below).
 - Changing trains: a fixed 2 minutes, plus the walk from the platform you arrive at to the one you
   leave from (centre to centre, at an easy walking pace, each minute counted 1.39), plus the wait
   for the next train. Platforms 80 m apart add 2 minutes; across one platform, nothing. Between
   two stations the player joined by a passage the walk is the straight line at 2 m/s, moving
-  walkways: 300 m takes 2.5 minutes rather than 5.4. Inside a station building the player drew,
-  the fixed 2 minutes count 1, and the wait counts as in a waiting room; the walk is as anywhere. Nobody changes back onto the line they just
-  left to go back the way they came: on a full line people wait at their station. Where a line
+  walkways: 300 m takes 2.5 minutes rather than 5.4. A bus stop changes on foot only within 150 m, and a
+  walk at a bus stop or BRT station with no passage takes a minute more (T-4079). To calculate faster, a bus
+  line's stops under 500 m apart that the same lines serve count as one stop for trips; every number shown is
+  shared back out over the real stops by the people and jobs near each (T-4094, T-4158). Inside a station building the player drew,
+  the fixed 2 minutes count 1, and the wait counts as in a waiting room; the walk is as anywhere. Nobody changes onto a line going back the
+  way they came: on a full line people wait at their station. Where a line
   comes back through a station (a loop on a stalk), people may change there onto the same line
   heading somewhere else, like any change.
 - A trip can start or end with a walk from its station to another within 300 m (or anywhere in
-  its complex), counted like a change's walk but with no fixed 2 minutes and no transfer fare. So
+  its complex), counted like a change's walk but with no fixed 2 minutes and no transfer fare. Two
+  stations the player took apart with the passage tool's remove button are no walk, unless a passage, a
+  building or a station near both puts them in one complex again (T-4048). So
   a trip home can take the way out backwards, walk included, without an extra change.
 - If the train is full when it arrives, the wait for one with room counts too, minute for minute,
   up to an hour.
@@ -167,7 +200,7 @@ counted in the totals, by no mode. Car ferries don't count as roads.
   player's own; older saves keep their fares), paid once a trip; choosing
   between routes sees only its first stretch. On high-speed lines the fare above the base is 1.25
   times as much (or the player's multiplier), by the share of the trip's km on them, so riders weigh
-  the dearer fare. Each line also has its own fare multiple (0 to 3, 1 to start) that works the same way
+  the dearer fare. Each line also has its own fare multiple (0 to 10, 1 to start, capped at a $1,000 base fare) that works the same way
   on its km and scales the base too: a trip pays the base times the highest multiple among the lines it
   rides, so one at 1.5 and one at 2 pays twice the base. A transfer fare the player sets ($0 to start) is paid at each change of line,
   except a change between two zone rides in one fare area, which is free, times the country's scale too; people weigh it when picking a route and the train, and the line
@@ -247,22 +280,30 @@ counted in the totals, by no mode. Car ferries don't count as roads.
 - Train: a trip between cities is planned, so its first train's wait is half the time between
   trains, but at most 5 minutes plus a sixth of it, and at most 30 minutes, and the "no train for
   hours" extra does not apply: 5 at a train every 10 minutes, 15 at an hourly train, 25 at one
-  every 2 hours, 30 at anything sparser. A change of trains on the way waits as on any trip, and
+  every 2 hours, 30 at anything sparser. Where several lines go, the train taken is again
+  chosen as on a local trip (three in four the one that gets there first), each line's wait spread
+  over twice its planned wait, and the riders
+  are put on the trains that way too. A change of trains on the way waits as on any trip, and
   commutes and outings between cities wait as local trips do.
 
 ### Walking the whole way
 
 - 13 real minutes a km, every minute counted 1.5. So 1 km costs 19.5 minutes, 2 km 39, 3 km 58.5.
   Walks over 10 km are not offered.
-- Against the car, a walk gets a 10 minute head start: the car side leaves out getting to the car
-  and walking from the space, and this stands for them. It is one number for commutes and everyday
-  trips and for every country.
+- No head start: a walk, the train and the car meet on their minutes alone (Anita took the 10
+  minute head start away, 2026-11-20). The same for commutes and everyday trips and in every
+  country.
 - Worked through: a 10 minute walk (0.77 km) against a 1 km drive in a dense district. The walk
   counts 15. The drive is 3.6 minutes at 16.5 km/h, counted 1.33, so 4.8, plus 7 to park, plus 6
-  for the $2.00, plus 0.4 for the $0.13 a km: 18.2. The walk is 10 ahead, so the difference is
-  18.2 - 15 + 10 = 13 minutes, and 13 minutes is 79%. About 4 in 5 people walk, and 1 in 5 drive.
-  At 0.5 km about 84% walk, at 1 km 74%, at 2 km 44%, at 3 km 18%. (With no train, free parking.)
-  A train that is good for the trip takes its share from both.
+  for the $2.00, plus 0.4 for the $0.13 a km: 18.2. The difference is 18.2 - 15 = 3.2 minutes, and
+  3.2 minutes is 58%: a bit more than half walk. At 0.5 km about 67% walk, at 1 km 52%, at 2 km
+  23%, at 3 km 8%. (With no train, free parking.) A train that is good for the trip takes its share
+  from both.
+- A tenth of people won't walk the whole way past 800 m (the median walk; about 1 in 20 can't walk
+  far, the rest won't). On those trips they choose only between the train or bus and the car, and
+  the "no train slower than walking" rule doesn't apply to them, so a bus that is slower than
+  walking still gets a few of them: in a dense district with a bus every 10 minutes, about 1 in 15
+  trips of 1 km goes by bus, where nobody did before.
 - A commute's distance for walking is between actual homes and jobs (six of each per 2 km zone),
   not between zone centres, so a 1 km commute across a zone line walks like a 1 km one.
 
@@ -272,26 +313,30 @@ The walk to and from the station. A train that is fast still has to be reached: 
 end is 39 perceived minutes before the train has moved, more than most short drives cost. Where
 parking is paid, rail wins easily (Hempstead to Midtown). The trip explorer shows any trip's real minutes and its effective time (the perceived minutes above) by train, car and walking, each with its sum in a hover.
 
-The player's answer is a bus (since T-1464). Anyone within 300 m of a bus route walks to it (their
-distance to the route plus 100 m), waits and rides to a station at 90% of what a car does on the road there, never under 30 km/h while moving (a bus lane), losing 28 seconds at each stop: about 19 km/h with stops every 400 m in a dense centre like Manhattan. The change to the
-train is free: one fare for the whole trip on the same curve. Every time someone boards a bus,
-including changing from a train to one, it costs them 4 perceived minutes on top of the wait. A home
-1.5 km from a station walks 29 perceived minutes to it, or about 22 by bus. Trips by bus alone count
+The player's answer is a bus (since T-1464). Anyone within 500 m of a bus route (300 m before T-3856, 600 m before T-4224) walks to it (their
+distance to the route plus 100 m), waits and rides to a station at 85% of what a car does on the road there, never under 25 km/h while moving (a bus lane; 35 on a line upgraded to BRT), losing 28 seconds at each stop: about 17 km/h with stops every 400 m in a dense centre like Manhattan. The change to the
+train is free: one fare for the whole trip on the same curve, the bus kilometres' part above the base at 0.8
+times unless the player sets another Bus multiple (on a BRT line 1.0 times, the BRT multiple). Boarding a bus costs only the wait, as boarding a train does
+(since T-3856; before, every bus boarding added 4 perceived minutes). Two things count against a bus (since T-4224):
+each minute aboard feels like 1.1, and the wait feels like at least 2 minutes, however often it comes. A home
+1.5 km from a station walks 29 perceived minutes to it, or about 18 by bus. Trips by bus alone count
 as rail. A bus is a third of a train car: riders mind its crowding from 45 aboard, it is at 100% with 53
 and takes 80 at the most (a train car: 112, 160 and 240).
 
 A ferry line (since T-2195) is a line like any other: people walk to its ports as to stations, wait
 half its headway, ride at the boats' own speed, change to and from trains as anywhere, and pay the
-same fare curve, its part above the base times the Ferry multiple (1.00 unless the player sets it).
-There is no extra boarding cost as for a bus. A boat holds two cars' riders, 480 at the most. Where
+same fare curve, its part above the base times its boat size's ferry multiple (Small 1.50, Medium and Large
+1.00 unless the player sets them). There is no extra boarding cost, as for any line. A boat holds its size's riders:
+Small one car's (240 at the most), Medium two (480), Large eight (1,920); a Small boat runs at 65 km/h, the others 45. Where
 the ferry is the quickest way across (Staten Island to Manhattan) it wins on these rules alone, and
 its trips count as rail.
 
-Ferry fans (since T-2196): a tenth of the people making a visit or going to an attraction find
-ferries fun, so for them an hour aboard a ferry feels like 6 minutes. Everything else (the walk, the
-wait, the fare, changes, crowding) counts as for anyone, and they still pick between the network and
-the car as anyone does. Commutes, errands, school and the rest have no fans. Fans make no new trips:
-they only move leisure trips that already go between the places a ferry links.
+Ferry fans (since T-2196, wider since T-3892): 15% of the people on any everyday trip (errands, visits,
+school, university, attractions), and half as many on airport and medical trips and commutes, find ferries
+fun, so for them an hour aboard a ferry feels like 6 minutes. Everything else (the walk, the wait, the fare,
+changes, crowding) counts as for anyone, and they still pick between the network and the car as anyone does.
+Trips between zones have no fans. Fans make no new trips: they only move trips
+that already go between the places a ferry links.
 
 ## Anita's two tests
 

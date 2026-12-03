@@ -19,6 +19,7 @@ import type { Overlay } from "./overlay";
 import { strokesFromPreview } from "./network";
 import { toLocal, unitPerPxAt } from "./geo";
 import { BusRoads, railRoad, type BusRefusal } from "./busRoads";
+import { buswaysOf } from "./buswayLines";
 
 /** the wait after the pointer moves before the streets are searched, ms; the search and fit take a few ms (notes/T-3016.md) and the workers drop stale asks */
 const REST_MS = 0;
@@ -102,6 +103,8 @@ export class StreetSnap {
   private shownWhy = "";
   private readonly tramRoads: BusRoads;
   private readonly railRoads: BusRoads;
+  /** the roads a BRT station stands beside: a bus may use busways, a tram may not */
+  private readonly brtRoads: BusRoads;
   private profile: SnapProfile = "tram";
   /** where a first click at the pointer would land on a street */
   ringAt: [number, number] | null = null;
@@ -124,6 +127,14 @@ export class StreetSnap {
   ) {
     this.tramRoads = new BusRoads(map, () => this.landed());
     this.railRoads = new BusRoads(map, () => this.landed(), railRoad);
+    // the station tool's hover is worked out again when the roads land (`landed` is for the track tool's search)
+    this.brtRoads = new BusRoads(map, () => this.redraw());
+    this.brtRoads.buswaySource = () => buswaysOf(overlay, true);
+  }
+
+  /** T-3378: the roads a bus may use, for placing a BRT station beside one */
+  get busRoads(): BusRoads {
+    return this.brtRoads;
   }
 
   /** the roads the snap follows now */
@@ -171,7 +182,7 @@ export class StreetSnap {
 
   /** Where a first click at (lng, lat) goes: onto the street within reach, or where it is. */
   landing(lng: number, lat: number): [number, number] {
-    const p = this.on ? this.roads.street({ lng, lat }, this.rail) : null;
+    const p = this.on ? this.roads.street({ lng, lat }, true) : null;
     return p ? [p.lng, p.lat] : [lng, lat];
   }
 
@@ -209,7 +220,7 @@ export class StreetSnap {
   move(px: number, py: number, lng: number, lat: number, onTrack: boolean, now = false) {
     if (!this.on) return;
     if (!this.from) {
-      const p = this.roads.street({ lng, lat }, this.rail);
+      const p = this.roads.street({ lng, lat }, true);
       this.ringAt = p ? [p.lng, p.lat] : null;
       return;
     }
@@ -349,7 +360,7 @@ export class StreetSnap {
     }
     const c = this.came;
     const turnM = this.rail ? railTurnM(this.railOpts().design) : TURN_M;
-    const leg = this.roads.tramLeg({ lng: f[0], lat: f[1] }, { lng: s.lng, lat: s.lat }, turnM, (TURN_DEG * Math.PI) / 180, (BACK_DEG * Math.PI) / 180, BACK_M, c && { lng: c[0], lat: c[1] }, (HARD_DEG * Math.PI) / 180, this.rail);
+    const leg = this.roads.tramLeg({ lng: f[0], lat: f[1] }, { lng: s.lng, lat: s.lat }, turnM, (TURN_DEG * Math.PI) / 180, (BACK_DEG * Math.PI) / 180, BACK_M, c && { lng: c[0], lat: c[1] }, (HARD_DEG * Math.PI) / 180, true);
     // tiles still landing: asked again when they have (`landed`)
     if (!leg.ready) {
       setTimeout(() => this.redraw(), SLOW_MS + 20);

@@ -82,7 +82,7 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
 - **Pairs**: places whose centres are under **250 km** apart pair 6 km zone to 6 km zone at their
   own distance; farther places pair at the distance between the places' centres, so their 6 km
   pairs add up to the places' trips exactly, each end's share by its zones' departures over the
-  normalisers and its attraction (DECISIONS-to-2026-10-19 2026-10-15, T-377). Opposite totals are averaged;
+  normalisers and its attraction (T-377). Opposite totals are averaged;
   pairs under 0.01 trips a day each way are pruned. Distances are great circles [T-128]. Local
   outings taper over 40-80 km, so the two layers meet without a gap or double count.
 - **Market rows**: each place's row (`app/src/game/market-rows.json` by zone id, T-776: its zones' sums, centre, country, income,
@@ -107,10 +107,28 @@ Generate **total** all-mode trips, then let the player's network earn rail's sha
   loads are their purposes'; a weekend scales their counts by errands' factor and their loads by
   each purpose's.
 - **What is solved**: pairs are built only between 6 km zones some station serves, whose stations
-  share a track component, with a car or a plane to compete with: on one landmass (T-375's, fixed
-  links joined), or far places that both have airports. Every other pair's trips are fixed: counted
-  in the totals, shown, never in the solve. The market's day and its corridors (place pairs) come
-  from the rows, the same in every part of it.
+  share a track component. Rail competes with the car on one landmass (T-375's, fixed links joined)
+  and with the plane between far places that both have airports. A pair with neither (two
+  landmasses, near or with an end that has no airport) has rail as its only way [T-2216]: each
+  income group's rail share is `Params::bound_share` against the car the pair would have over a
+  bridge that is not there (all up to 3 times its cost, none from 4, linear between), the rest no
+  way. Commutes and outings between two landmasses the same against their own car, with no walkers.
+  Zones on two lands count as two landmasses (T-2216 stage 2, `Market::zone_rule`): a zone's land is
+  its main part's (`zone_parts`; the pack's most populous part is its place's landmass, another part
+  its world landmass where it reaches the grid's edge or lies on another landmass than the main
+  part, else an island of its own), so the pair loses the car, keeps its places' plane, and with
+  none takes the bound. A zone's sites walk and ride only to stations on its land, a station's land
+  being its nearest site's own part's (the local layer's rule, demand-mode.md 4.3).
+  The trip explorer gives code 8 where that cut-off leaves rail at 0 (`marketTrip.cutOff`). The city
+  inspector's inter-city bar shows these trips as "No route", not car [T-2216 stage 3]: per corridor
+  `corridor_mode`'s car share is 0 between landmasses and the share of its trips between zones on two
+  lands (`Market::apart`, island zones counted by their share of the place's departures and attraction,
+  an unopened place's too) is taken out of the car, becoming the plane's where the places have one;
+  what rail takes leaves the rest (`corridorAt`), the commute legs of a corridor with no car at all
+  included; a place's own row likewise by `Market::apart().own` (the book's `apart`); outings between
+  two lands come from `everyday_place_legs`. The far-zoomed bubbles take the place's own row's share
+  (through the zone's Trips within) but not the shares of its trips with other places. The market's day and its
+  corridors (place pairs) come from the rows, the same in every part of it.
 - **Zone pairs in chunks** [T-780]: a zone's trips with the zones of each place that come after it
   in the market's zone order are dealt in chunks of about 1 trip a day each way (`MARKET_CHUNK`),
   by systematic sampling over that place's zones by their trips from a start fixed by the two
@@ -152,7 +170,7 @@ route search charges fares at a longer trip's weight, 0.4 of that** (`marketFare
 option A, T-3239: every country's three groups average 0.40 by their trips), so a longer trip picks
 between a high-speed line and a slower one at about the weight its groups choose rail at. Each
 trip's fare is weighed again by its group's factor and by its origin's fare scale over its default
-(on the expected fare km of each station pair's strategy as searched, so routes stay as the search
+(its country's, or with fares by city its own city's, T-3766: `set_fare_factors_by`) (on the expected fare km of each station pair's strategy as searched, so routes stay as the search
 gives them) [T-1286]. Commutes and outings between zones keep one group, the car's money at 3
 minutes a dollar and the fare at their home's weight in mode choice, but share the longer trips'
 route search, so they too pick routes at 0.4 (the lie; notes/T-3239.md). All of it is damped by the trip's length as the local walking share is
@@ -212,8 +230,12 @@ air by hours on the train: notes/T-712.md.
   plus a sixth of the headway, and 30 minutes, with no tolerance penalty (T-1430; the same as the
   local wait up to a train every 15 minutes, 15 at an hourly train, 25 at one every 2 hours). A
   change of trains on the way waits half the headway as in the local layers, and commutes and
-  everyday outings between zones wait as they do. The search costs each station as a trip's start
-  both ways (`Skims::entry_r`); the riders' loads follow the station's ordinary strategy.
+  everyday outings between zones wait as they do. With several lines, each line's planned wait is
+  uniform over twice its planned wait and lines are taken as in a local trip (T-4041: three quarters
+  the first to arrive, a quarter the first train that can still get there in time). The search costs
+  each station as a trip's start both ways (`Skims::entry_r`), and the longer trips' riders board
+  their first train by those planned shares (`EntryDeps`, `DestAssign::take_entry`); the commutes
+  and outings between zones board by the ordinary ones.
 
 The car's and the plane's costs are by place (the car's at the places' centres and their mean
 parking), so a pair's split of its trips not by rail between car and plane is the same whoever
@@ -228,8 +250,9 @@ choose rail or car as local commutes do, on the ratio curve of their costs (dema
 T-918; no walking between zones), the drive weighted 1.33 plus the work end's parking; their loads are the work purpose's [T-158]. Inter-city trips' period
 shares are 20/35/25/15/5%; their weekend factor 1.58.
 
-Not modelled yet: coach, a car between landmasses (a ferry where the market has no car at all,
-T-1396), induced travel, traffic on routed drives.
+Not modelled yet: coach, a car carried by ferry between landmasses (car ferries count as no road,
+T-2216), flights within a place (Naha - Ishigaki is Okinawa's own: boat only), induced travel, traffic
+on routed drives.
 
 ## 5.2 Where a long-distance trip starts and ends
 
@@ -245,7 +268,7 @@ affiliation bypasses the player's local network.
 **Seeing them** [T-118, T-3503]: the bubbles count them at the end in the zone in view (a
 Philadelphia bubble's trips to New York at its homes; one between two parts of one zone at both
 its ends, and in its Trips within, T-3509), and a selected bubble set and a selected
-station list them by place and draw them by far zone ([ui-demand-views.md](ui-demand-views.md) "Inter-city trips"). A selection of
+station list them by place and draw them by far zone, a selection's own zone's from 50 km out ([ui-demand-views.md](ui-demand-views.md) "Inter-city trips", T-4140). A selection of
 local cells is mapped to the market through its 600 m squares: the sites were built from the same
 cells, so each selected cell falls in one site's square; a square counts the selected share of its
 people (homes) or attraction (destinations), and a site's share of its zone's departures is its

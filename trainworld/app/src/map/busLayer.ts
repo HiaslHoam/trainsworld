@@ -2,12 +2,15 @@
 // A bus line has no track, so the network buffers hold no strokes for it; this layer draws its drawn
 // route from `lineStats[id].bus` instead, in the renderer's own pass (renderer.ts calls `draw` before
 // the track): half a rail line's width in the line's colour on the casing, a planned route as rail
-// blueprint is, the 300 m corridor of the selected line as a thin outline under everything, small
+// blueprint is, the 600 m corridor of the selected line as a thin outline under everything, small
 // rings for its street stops from zoom 13 and rounded squares for its ends. A stop at a train station
 // is drawn like any other, on the route where it passes nearest the station (T-2982), in a second pass
 // after the stations (`drawStationStops`), so it reads over the station's mark where they meet
 // (T-2948); a thin dashed line in the map's ink, faint, runs from it to the station from zoom 13, the
-// transfer, and the same between two lines' stops at one place for demand (T-2992, game/busLinks.ts). A loop that runs one way has small arrowheads in its colour along it from zoom 12, sticking
+// transfer, and the same from a plain stop to another line's stop at a station within demand's merge (T-2992,
+// game/busLinks.ts). Two plain stops that connect but are drawn apart (one place for demand, or a walk apart)
+// get the same dashed line (T-3890, T-4079), as does a BRT station's join with no passage; the hovered
+// and the selected stop's places are lit. A loop that runs one way has small arrowheads in its colour along it from zoom 12, sticking
 // out on both sides of the route (T-2991, oneWayMarks.ts).
 //
 // A ferry line (T-2194) has a bus line's row, so it is drawn here too: its route dashed on a continuous
@@ -29,28 +32,34 @@ import { render } from "preact";
 import { Icon } from "../ui/widgets";
 import { speedColour, profitColour, rgb, rgbf, LEVEL_COLOURS } from "../game/palette";
 import type { ShadeColours } from "../game/shadeTable";
-import type { WorldView } from "../game/types";
+import type { LineInput, LineStats, WorldView } from "../game/types";
 import { anchor, kAtY, pxPerUnitAt, toLocal, type Anchor } from "./geo";
 import { compile, PROJECT_GLSL, PROJECT_UNIFORMS, setCamera, uniforms, type LocalCamera } from "./gl";
 import type { Overlay } from "./overlay";
 import { SPEED_LEVEL, speedAt } from "./network";
 import { topSeg } from "./pick";
+import { hidden } from "./visibility";
 import { headingAtPlane } from "./halfDot";
-import { rightHand } from "../game/world";
+import { namedBusStops, rightHand, stationsById } from "../game/world";
 import { factRow, headingChevron, lineBullet } from "./trackTagRows";
 import type { TipLine } from "./networkTips";
 import { ARROW_SPREAD, ARROW_ZOOM, ONE_WAY_STEP_M, oneWayEvery } from "./oneWayMarks";
-import { busStopLinks } from "../game/busLinks";
+import { brtJoins, busPlaceOf, busPlaces, busStopLinks } from "../game/busLinks";
+import { dotGroups } from "../game/complexView";
+import { checkPatches, worldDiff } from "../game/worldDiff";
 import { ROW_SLOT, profileOf } from "./profiles";
+import type { BusAhead } from "./busAhead";
 
 /** Street stops are drawn from this zoom, ends from `END_ZOOM` (T-2950). */
 export const BUS_RING_ZOOM = 13;
 export const BUS_END_ZOOM = 11;
 /** A bus line is this share of a rail line's width, its casing this share of a rail line's. */
 const WIDTH_SHARE = 0.45;
+/** T-3907: a BRT line's route is drawn this much wider than a plain bus line's (outside the Traffic view, where width is riders) */
+const BRT_WIDTH = 1.4;
 const CASING_SHARE = 0.6;
-/** Ground metres each side of the route that its riders walk from (demand's corridor). */
-export const CORRIDOR_M = 300;
+/** Ground metres each side of the route that its riders walk from (demand's corridor, sim `BUS_REACH_M`). */
+export const CORRIDOR_M = 500;
 /** The selected line's corridor outline: opacity of the line's colour, and thickness in CSS px (T-1490). */
 const OUTLINE_ALPHA = 0.75;
 const OUTLINE_PX = 1;
@@ -75,11 +84,31 @@ const FLAG_MUTE = 16;
 const MUTE_ALPHA = 0.4;
 const MUTE_GREY = "0.3";
 const TRANSFER_PX = 1.5, TRANSFER_DASH_WIDTHS = 4.5, TRANSFER_ALPHA = 0.5;
+/** T-3890: a connector between two bus stops that connect but are drawn apart, dashed as a transfer line
+ * (T-4079: a white connector is a built passage's alone); at most `LIT_LINKS` lit at once with their stops,
+ * in the map's ink at full strength. */
+const LIT_LINKS = 16;
+/** T-3890: the most stop marks lit at once (a place's stops, hovered or selected) */
+const LIT_STOPS = 32;
+/** a blueprint station's fill (rendererShaders.ts `BP_FILL`) */
+const BP_FILL = "vec3(0.663, 0.804, 0.953)";
 /** T-2991: an arrow's direction is taken over this many ground metres either side, so one at a
  * corner leans with the turn; how far its barbs reach past the route each side, device px at least
  * and as a share of the route's width */
 const ARROW_TURN_M = 12;
 const ARROW_BARB_PX = 4, ARROW_BARB_SHARE = 1.5;
+/** T-3944: a BRT line's lanes, out of the picking and drawn in pass 5: constructed ones a thin dashed white border
+ * just inside the line's colour each side (`brtLane`; outside it, a white casing hid it in the light theme), new ones in the blueprint a band of blueprint round the line's casing (a blueprint station's fill, the
+ * blueprint's rail along its edge), and ones in the blueprint on a constructed line's lanes (`FLAG_LANE_FREE`, nothing
+ * to pay) only that edge, dashed */
+const FLAG_LANE = 64, FLAG_LANE_FREE = 128;
+/** the constructed lanes' border: its width, how far inside the colour's edge, its dash and gap, CSS px; drawn once
+ * the line's colour is `LANE_MIN_PX` wide; its dashes (and the blueprint's free edge's) are `LANE_PERIOD_M` long */
+const LANE_PX = 1, LANE_INSET_PX = 1, LANE_MIN_PX = 5;
+/** a dash and its gap in metres of ground at every zoom (the dash is `DASH_ON` of it: 24 m on, 16 m off) */
+const LANE_PERIOD_M = 40;
+/** the blueprint's band each side: this share of the line's width, at least `LANE_BP_PX` CSS px */
+const LANE_BP_SHARE = 0.8, LANE_BP_PX = 3;
 /** Bus arrows keep at least this gap, CSS px (Anita, 2026-11-18: seen from zoom 12, a chevron on every side of a small loop). */
 const BUS_ARROW_GAP_PX = 50;
 
@@ -98,6 +127,10 @@ interface BusSource {
   transfers: number[];
   /** T-2194: a ferry line, and each port's landing and berth (lng, lat, lng, lat) */
   ferry: boolean;
+  /** T-3907: on BRT, drawn `BRT_WIDTH` wider */
+  brt: boolean;
+  /** T-3944: its BRT lanes, runs of [kind, points, lng, lat, ...] (`ClockBus.lanes`) */
+  lanes: number[];
   spurs: number[];
   /** the stops riders are counted between, in run 0's order (lng, lat): a ferry's berths, a bus's demand stops */
   marks: number[];
@@ -109,6 +142,10 @@ interface BusSource {
   /** T-3147: per stop id served one way, the plane heading of its buses there (`LineStats.oneWayAt`) */
   ways: Record<string, number>;
 }
+
+/** T-3890: a connector: its two ends (lng, lat, lng, lat), the two stops' lines and ids, drawn as a
+ * blueprint while either line is planned, and whether riders walk it */
+interface LinkSource { at: number[]; lines: [number, number]; stops: number[]; bp: boolean; walk: boolean }
 
 /** The sources' geometry in local units of one anchor. */
 interface Built {
@@ -143,6 +180,10 @@ interface Built {
   stopAlong: Map<number, number[]>;
   /** T-2991: one-way loops' arrows, `ARROW_STRIDE` numbers each */
   arrows: Float32Array;
+  /** T-3890: per connector drawn, its two stops' ids */
+  linkStops: number[];
+  /** T-3944: the first lane segment; they run to `count` */
+  laneFirst: number;
 }
 
 /** Per arrow: x, y, its direction (a unit vector), its colour packed as `info`'s, its line, its
@@ -165,7 +206,7 @@ uniform int u_sel;
 uniform int u_hot;
 uniform int u_lit[${LIT_MAX}];   // T-2993: lines the bus tool's route will change with, u_lit_n of them
 uniform int u_lit_n;
-uniform int u_only;          // -1 every line, -2 the selected line, else that line only
+uniform int u_only;          // -1 every line, -2 the selected line, -3 the dashed transfer lines and connectors alone (drawn last, over the lines), else that line only
 uniform float u_dim;
 uniform float u_alpha;       // the corridor's
 uniform vec3 u_casing_rgb;
@@ -181,7 +222,17 @@ uniform float u_xfer;        // T-2982: 1 draws the transfer lines (colour pass 
 uniform float u_xfer_w;      // their width, device px
 uniform vec3 u_xfer_rgb;
 uniform float u_xfer_alpha;
+uniform int u_lit_links[${LIT_LINKS}]; // T-3890: the connectors lit (a transfer line's place in linkStops, its a_info.z)
+uniform int u_lit_links_n;
+uniform int u_no_bp;         // 1: blueprint pieces are not drawn (Settings' Show blueprints)
+uniform int u_lane_kind;     // T-3944: pass 5 draws the blueprint's new lanes (0), the constructed ones (1) or the blueprint's free ones (2)
+uniform vec3 u_lane_rgb;     // the constructed lanes' border
+uniform float u_lane_edge;   // the new lanes' band's edge in the rail's colour, device px
+uniform float u_lane_period; // their dash and gap, device px
+uniform float u_lane_in;     // with no stencil, the band's inner edge as a width beyond the line's own; under -1e5 with one
 out vec3 v_color;
+flat out float v_in;         // T-3944: half that width, device px; -1 for none
+flat out float v_edge;       // the band's edge, device px, where it has one (the new lanes'), else 0
 out float v_alpha;
 out vec4 v_cap;
 out float v_dash;            // T-2194: device px along a ferry's route, -1 elsewhere
@@ -195,13 +246,17 @@ void main() {
   bool lit = false;
   for (int k = 0; k < ${LIT_MAX}; k++) if (k < u_lit_n && u_lit[k] == id) lit = true;
   bool xfer = (flags & ${FLAG_TRANSFER}) != 0;
-  if ((u_only >= 0 && id != u_only) || (u_only == -2 && (!sel || xfer)) || (u_pass == 2 && (flags & ${FLAG_FERRY | FLAG_SPUR | FLAG_TRANSFER | FLAG_MUTE}) != 0)
-      || (xfer && (u_pass != 1 || u_xfer < 0.5))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  bool lane = (flags & ${FLAG_LANE}) != 0;
+  if ((u_only >= 0 && id != u_only) || (u_only == -2 && (!sel || xfer)) || (u_only == -3 && !xfer) || (xfer && u_only != -3) || (u_pass == 2 && (flags & ${FLAG_FERRY | FLAG_SPUR | FLAG_TRANSFER | FLAG_MUTE}) != 0)
+      || (xfer && (u_pass != 1 || u_xfer < 0.5)) || (u_no_bp == 1 && bp) || (lane != (u_pass == 5)) || (lane && u_lane_kind != (!bp ? 1 : (flags & ${FLAG_LANE_FREE}) != 0 ? 2 : 0))) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  bool hotLink = false;
+  if (xfer && a_info.z >= 0.0) for (int k = 0; k < ${LIT_LINKS}; k++) if (k < u_lit_links_n && u_lit_links[k] == int(a_info.z + 0.5)) hotLink = true;
   bool paint = u_pass == 1 && !bp && !xfer && !mute;
   float p = paint && a_col >= 0.0 ? a_col : a_info.z;
   vec3 own = vec3(floor(p / 65536.0), mod(floor(p / 256.0), 256.0), mod(p, 256.0)) / 255.0;
   vec3 col = mute ? mix(own, u_xfer_rgb, ${MUTE_GREY}) : paint && a_col < -1.5 ? u_track_rgb : own;
-  float w = xfer ? u_xfer_w : u_pass < 2 ? u_width * a_w + (u_pass == 0 ? u_add : 0.0) + (sel || lit ? u_extra : 0.0) : u_width;
+  float w = xfer ? u_xfer_w : u_pass < 2 ? u_width * a_w + (u_pass == 0 ? u_add : 0.0) + (sel || lit ? u_extra : 0.0)
+    : lane ? u_width * a_w + u_add + (sel || lit ? u_extra : 0.0) : u_width;
   if (u_pass == 0 && bp) w += 2.0 * u_rail;
   float faint = 1.0;
   if (u_pass < 2) {
@@ -226,10 +281,13 @@ void main() {
   gl_Position = c;
   float ext = (along * 2.0 - 1.0) * w * 0.5, ua = along * len + ext;
   v_cap = vec4(ua, len - ua, side * w * 0.5, w * 0.5);
-  v_period = xfer ? max(${TRANSFER_DASH_WIDTHS.toFixed(1)} * w, 5.0) : max(${DASH_WIDTHS.toFixed(1)} * w, 6.0);
-  v_dash = u_pass == 1 && (flags & ${FLAG_FERRY | FLAG_TRANSFER}) != 0 ? a_info.w * u_px_per_unit + ua : -1.0;
-  v_alpha = faint * (u_pass == 2 ? u_alpha : (sel ? 1.0 : mute ? ${MUTE_ALPHA} : u_dim)) * (xfer ? u_xfer_alpha : 1.0);
-  if (u_pass == 0) v_color = bp ? u_rail_rgb : u_casing_rgb;
+  v_in = lane && u_lane_in > -1e5 ? 0.5 * (u_width * a_w + u_lane_in + (sel || lit ? u_extra : 0.0)) : -1.0;
+  v_period = lane ? u_lane_period : xfer ? max(${TRANSFER_DASH_WIDTHS.toFixed(1)} * w, 5.0) : max(${DASH_WIDTHS.toFixed(1)} * w, 6.0);
+  v_dash = (u_pass == 1 && (flags & ${FLAG_FERRY | FLAG_TRANSFER}) != 0) || (lane && (!bp || (flags & ${FLAG_LANE_FREE}) != 0)) ? a_info.w * u_px_per_unit + ua : -1.0;
+  v_alpha = faint * (u_pass == 2 ? u_alpha : (sel ? 1.0 : mute ? ${MUTE_ALPHA} : u_dim)) * (xfer ? (hotLink ? 1.0 : u_xfer_alpha) : 1.0);
+  v_edge = lane && u_lane_kind == 0 ? u_lane_edge : 0.0;
+  if (lane) v_color = u_lane_kind == 0 ? ${BP_FILL} : u_lane_kind == 2 ? u_rail_rgb : u_lane_rgb;
+  else if (u_pass == 0) v_color = bp ? u_rail_rgb : u_casing_rgb;
   else if (xfer) v_color = u_xfer_rgb;
   else {
     v_color = col;
@@ -247,9 +305,13 @@ in float v_alpha;
 in vec4 v_cap;
 in float v_dash;
 flat in float v_period;
+flat in float v_in;
+flat in float v_edge;
+uniform vec3 u_rail_rgb;
 out vec4 o;
 void main() {
   float past = -min(v_cap.x, v_cap.y);
+  if (v_in > 0.0 && (past > 0.0 ? length(vec2(past, v_cap.z)) : abs(v_cap.z)) < v_in) discard;
   float a = past > 0.0 ? clamp(0.5 - (length(vec2(past, v_cap.z)) - v_cap.w), 0.0, 1.0) * v_alpha : v_alpha;
   if (v_dash >= 0.0) {
     // a ferry's dash, its ends softened over a pixel
@@ -257,7 +319,10 @@ void main() {
     a *= clamp(min(f, on - f) + 0.5, 0.0, 1.0);
   }
   if (a <= 0.0) discard;   // the stencil passes must not mark a cap's empty corners
-  o = vec4(v_color * a, a);
+  vec3 col = v_color;
+  // T-3944: the new lanes' band takes the rail's colour along its outer edge
+  if (v_edge > 0.0) col = mix(col, u_rail_rgb, clamp((past > 0.0 ? length(vec2(past, v_cap.z)) : abs(v_cap.z)) - (v_cap.w - v_edge) + 0.5, 0.0, 1.0));
+  o = vec4(col * a, a);
 }`;
 
 const STOP_VS = `#version 300 es
@@ -268,6 +333,10 @@ uniform vec2 u_r;            // a ring's outer radius and an end's half side, de
 uniform vec3 u_rail_rgb;
 uniform float u_rings;       // 0: the ends only
 uniform float u_keep;        // T-3297: 1 where buses keep right, -1 left
+uniform int u_lit_stops[${LIT_STOPS}]; // T-3890: the stops lit (their places in the stops' buffer), u_lit_stops_n of them
+uniform int u_lit_stops_n;
+uniform int u_no_bp;         // 1: blueprint stops are not drawn
+uniform int u_base;          // the first stop this pass draws, in that buffer
 in vec4 a_stop;              // x, y, 1 a ring + 2 a blueprint's, the colour packed
 in vec2 a_way;               // the local direction a one-way stop's buses go, else 0
 out vec2 v_p;
@@ -278,6 +347,7 @@ flat out float v_r;
 void main() {
   int code = int(a_stop.z + 0.5);
   bool ring = (code & 1) != 0, bp = (code & 2) != 0;
+  if (u_no_bp == 1 && bp) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   if (ring && u_rings < 0.5) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   float r = ring ? u_r.x : u_r.y;
   vec2 corner = vec2(float(gl_VertexID & 1) * 2.0 - 1.0, gl_VertexID < 2 ? -1.0 : 1.0);
@@ -297,6 +367,7 @@ void main() {
   }
   float p = a_stop.w;
   v_color = bp ? u_rail_rgb : vec3(floor(p / 65536.0), mod(floor(p / 256.0), 256.0), mod(p, 256.0)) / 255.0;
+  for (int k = 0; k < ${LIT_STOPS}; k++) if (k < u_lit_stops_n && u_lit_stops[k] == gl_InstanceID + u_base) v_color = mix(v_color, vec3(1.0), ${HOT_MIX});
 }`;
 
 const STOP_FS = `#version 300 es
@@ -335,6 +406,7 @@ uniform float u_clear;       // device px from a stop's middle an arrow's back k
 uniform int u_sel;
 uniform int u_hot;
 uniform float u_dim;
+uniform int u_no_bp;         // 1: blueprint arrows are not drawn
 in vec4 a_arrow;             // x, y, direction
 in vec4 a_arrow2;            // colour packed, line, its place in its line's arrows, metres to its nearest stop
 in float a_bp;
@@ -343,7 +415,7 @@ flat out vec3 v_color;
 flat out float v_alpha;
 void main() {
   float w = u_size.y, l = 0.8 * w, t = 2.0 * u_size.x;   // a chevron stroked as thick as the route
-  if (mod(a_arrow2.z, u_every) > 0.5 || a_arrow2.w * u_m_px < u_clear + 0.5 * l) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+  if ((u_no_bp == 1 && a_bp > 0.5) || mod(a_arrow2.z, u_every) > 0.5 || a_arrow2.w * u_m_px < u_clear + 0.5 * l) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   vec4 c0 = project(a_arrow.xy);
   vec4 c1 = project(a_arrow.xy + a_arrow.zw);
   vec2 half_vp = u_viewport * 0.5;
@@ -408,6 +480,8 @@ export interface BusStyle {
   hot: number;
   /** T-2993: lines lit as the hovered one, numbers (at most LIT_MAX) */
   lit: readonly number[];
+  /** T-3890: bus stops lit (ids): the hovered and the selected stop's places */
+  litStops: readonly number[];
   dim: number;
   shades: ShadeColours;
   fill: Float32Array;
@@ -418,9 +492,39 @@ export interface BusStyle {
   phases: Float32Array;
   meta: Float32Array;
   trackRgb: Float32Array;
+  /** T-4262: the target drawn into has a stencil buffer; absent: asked of GL (a getParameter waits for the GPU) */
+  stencil?: boolean;
 }
 
 export type BusPaintKind = "speed" | "profit" | "level" | null;
+
+const sameSet = (a: ReadonlySet<number>, b: ReadonlySet<number>) => a === b || (a.size === b.size && [...a].every((x) => b.has(x)));
+/** T-4150: `busStopLinks` again only when a bus line's stops are other objects */
+let stopLinksLast: { lines: { line: number; stops: readonly unknown[] }[]; out: number[] } | null = null;
+function stopLinksOf(lines: Parameters<typeof busStopLinks>[0]): number[] {
+  const was = stopLinksLast;
+  if (was && !checkPatches() && was.lines.length === lines.length && was.lines.every((x, i) => x.line === lines[i].line && x.stops === lines[i].stops)) return was.out;
+  const out = busStopLinks(lines);
+  stopLinksLast = { lines: lines.map((x) => ({ line: x.line, stops: x.stops })), out };
+  return out;
+}
+
+/** T-4150 stage 2: each bus line's source as last made, by its figures (its row with it) */
+const sourceOf = new WeakMap<LineStats, { l: LineInput; src: BusSource }>();
+function busSource(l: LineInput, st: LineStats, b: NonNullable<LineStats["bus"]>): BusSource {
+  const stops: number[] = [], spurs: number[] = [], stopIds: number[] = [], transfers: number[] = [];
+  // a ferry's stops are its ports, drawn as the stations they are
+  if (!b.ferry) for (const s of b.stops) {
+    stops.push(s.lng, s.lat, s.kind);
+    stopIds.push(s.id);
+    if (s.at && (s.at[0] !== s.lng || s.at[1] !== s.lat)) transfers.push(s.lng, s.lat, s.at[0], s.at[1]);
+  }
+  for (const p of b.ferry?.ports ?? []) spurs.push(...p.landing, ...p.berth);
+  const marks = b.ferry ? b.ferry.ports.flatMap((p) => p.berth) : b.stops.flatMap((s) => [s.lng, s.lat]);
+  const n = marks.length / 2;
+  const runs = st.status === "running" && Math.max(l.tph.high, l.tph.medium, l.tph.low) > 0 && st.stopS.length === 2 && st.stopS.every((s) => s.length === n);
+  return { id: l.num, colour: l.colour, built: b.built, route: b.routeLL, street: b.streetLL, stops, stopIds, transfers, ferry: !!b.ferry, brt: !!b.brt, lanes: b.lanes ?? [], spurs, marks, stopS: runs ? st.stopS : null, oneWay: !!st.loop && st.oneWay, ways: st.oneWayAt ?? {} };
+}
 
 export class BusLayer {
   private gl: WebGL2RenderingContext | null = null;
@@ -442,6 +546,10 @@ export class BusLayer {
   version = 0;
   /** T-2982: the dashed lines from stops to the train stations beside them (checks read it) */
   transfers = 0;
+  /** T-3890: the connectors between stops at one place for demand, and between stops a walk apart (checks read them) */
+  links = 0;
+  walks = 0;
+  private linkSrc: LinkSource[] = [];
   private byId = new Map<number, BusSource>();
   private built: Built | null = null;
   /** the build the GPU holds */
@@ -453,10 +561,10 @@ export class BusLayer {
     this.gl = gl;
     this.segProg = compile(gl, SEG_VS, SEG_FS);
     this.stopProg = compile(gl, STOP_VS, STOP_FS);
-    this.su = uniforms(gl, this.segProg, [...PROJECT_UNIFORMS, "u_viewport", "u_width", "u_add", "u_extra", "u_pass", "u_sel", "u_hot", "u_lit", "u_lit_n", "u_only", "u_dim", "u_alpha", "u_casing_rgb", "u_rail_rgb", "u_rail", "u_px_per_unit", "u_track_rgb", "u_xfer", "u_xfer_w", "u_xfer_rgb", "u_xfer_alpha"]);
-    this.pu = uniforms(gl, this.stopProg, [...PROJECT_UNIFORMS, "u_viewport", "u_r", "u_rail_rgb", "u_rings", "u_fill", "u_rim", "u_keep"]);
+    this.su = uniforms(gl, this.segProg, [...PROJECT_UNIFORMS, "u_viewport", "u_width", "u_add", "u_extra", "u_pass", "u_sel", "u_hot", "u_lit", "u_lit_n", "u_only", "u_dim", "u_alpha", "u_casing_rgb", "u_rail_rgb", "u_rail", "u_px_per_unit", "u_track_rgb", "u_xfer", "u_xfer_w", "u_xfer_rgb", "u_xfer_alpha", "u_lit_links", "u_lit_links_n", "u_lane_kind", "u_lane_rgb", "u_lane_period", "u_lane_in", "u_lane_edge", "u_no_bp"]);
+    this.pu = uniforms(gl, this.stopProg, [...PROJECT_UNIFORMS, "u_viewport", "u_r", "u_rail_rgb", "u_rings", "u_fill", "u_rim", "u_keep", "u_lit_stops", "u_lit_stops_n", "u_base", "u_no_bp"]);
     this.arrowProg = compile(gl, ARROW_VS, ARROW_FS);
-    this.au = uniforms(gl, this.arrowProg, [...PROJECT_UNIFORMS, "u_viewport", "u_size", "u_every", "u_m_px", "u_clear", "u_sel", "u_hot", "u_dim", "u_casing_rgb"]);
+    this.au = uniforms(gl, this.arrowProg, [...PROJECT_UNIFORMS, "u_viewport", "u_size", "u_every", "u_m_px", "u_clear", "u_sel", "u_hot", "u_dim", "u_casing_rgb", "u_no_bp"]);
     this.arrowVao = gl.createVertexArray();
     this.segVao = gl.createVertexArray();
     this.stopVao = gl.createVertexArray();
@@ -477,39 +585,97 @@ export class BusLayer {
     return true;
   }
 
+  /** T-4147: routes drawn ahead of the world (game/pending.ts), and the world last taken, to draw them over it */
+  private over: ReadonlyMap<number, BusAhead> | null = null;
+  private lastW: WorldView | null = null;
+  private lastHide: ReadonlySet<number> = new Set();
+
+  /** Draw these lines on their new routes until the next call (null: as the world has them); true when that changed
+   * what is drawn. */
+  setAhead(over: ReadonlyMap<number, BusAhead> | null): boolean {
+    if (!over && !this.over) return false;
+    this.over = over;
+    return this.set(this.lastW, this.lastHide);
+  }
+
   /** Take the world's bus lines; true when what is drawn changed. */
   set(w: WorldView | null, hide: ReadonlySet<number> = new Set()): boolean {
-    const next: BusSource[] = [];
+    const was = this.lastW, wasHide = this.lastHide, groups = dotGroups.peek();
+    this.lastW = w;
+    this.lastHide = hide;
+    // T-4150: an edit that changed no bus line, no BRT station and no passage, the places and the groups as they were
+    if (w && was && w !== was && !this.over && groups === this.lastGroups && sameSet(hide, wasHide) && busPlaces(w) === busPlaces(was) && !this.drawnChanged(was, w)) {
+      if (checkPatches() && this.rebuilt(w, hide)) console.error("T-4150 check: the bus layer kept differs from a whole build");
+      return false;
+    }
+    this.lastGroups = groups;
+    return this.rebuilt(w, hide);
+  }
+
+  /** the distance groups last drawn from */
+  private lastGroups: unknown = null;
+
+  /** Whether an edit from `a` to `b` changed a bus line, a BRT station or the passages (all the layer reads but the places). */
+  private drawnChanged(a: WorldView, b: WorldView): boolean {
+    const d = worldDiff(a, b);
+    if (!d || d.links) return true;
+    for (const id of d.lines) if (a.lineStats[id]?.bus || b.lineStats[id]?.bus) return true;
+    // (a BRT station's dashed joins read every station of its group: where they are and whether they are built)
+    const groups = dotGroups.peek();
+    for (const [x, y] of d.stations.values()) {
+      if (x?.brt || y?.brt) return true;
+      const g = groups?.of.get((y ?? x)!.id), members = g !== undefined ? groups!.members.get(g) : undefined;
+      // (T-4150 stage 2: the world's stations by id only for a group of more than the station itself)
+      if (members && members.length > 1 && members.some((id) => stationsById(b).get(id)?.brt)) return true;
+    }
+    return false;
+  }
+
+  /** The layer's lines from the world; true when what is drawn changed. */
+  private rebuilt(w: WorldView | null, hide: ReadonlySet<number>): boolean {
+    const next: BusSource[] = [], nextLinks: LinkSource[] = [];
     if (w) {
       for (const l of w.save.lines) {
-        const b = w.lineStats[l.id]?.bus;
+        const st = w.lineStats[l.id], b = st?.bus;
         // T-3420: a line the player hid is not drawn
         if (!b || b.routeLL.length < 4 || hide.has(l.num)) continue;
-        const stops: number[] = [], spurs: number[] = [], stopIds: number[] = [], transfers: number[] = [];
-        // a ferry's stops are its ports, drawn as the stations they are
-        if (!b.ferry) for (const s of b.stops) {
-          stops.push(s.lng, s.lat, s.kind);
-          stopIds.push(s.id);
-          if (s.at && (s.at[0] !== s.lng || s.at[1] !== s.lat)) transfers.push(s.lng, s.lat, s.at[0], s.at[1]);
-        }
-        for (const p of b.ferry?.ports ?? []) spurs.push(...p.landing, ...p.berth);
-        const marks = b.ferry ? b.ferry.ports.flatMap((p) => p.berth) : b.stops.flatMap((s) => [s.lng, s.lat]);
-        const st = w.lineStats[l.id], n = marks.length / 2;
-        const runs = st.status === "running" && Math.max(l.tph.high, l.tph.medium, l.tph.low) > 0 && st.stopS.length === 2 && st.stopS.every((s) => s.length === n);
-        next.push({ id: l.num, colour: l.colour, built: b.built, route: b.routeLL, street: b.streetLL, stops, stopIds, transfers, ferry: !!b.ferry, spurs, marks, stopS: runs ? st.stopS : null, oneWay: !!st.loop && st.oneWay, ways: st.oneWayAt ?? {} });
+        // T-4150 stage 2: a line's source is made again only when its row or figures are other objects (`transfers` gets
+        // the stop links' dashes below, so each draw has its own copy)
+        let k = sourceOf.get(st);
+        if (!k || k.l !== l || checkPatches()) sourceOf.set(st, (k = { l, src: busSource(l, st, b) }));
+        next.push({ ...k.src, transfers: k.src.transfers.slice() });
       }
-      // T-2992: stops of two bus lines at one place for demand
-      const links = busStopLinks(w.save.lines.flatMap((l) => { const b = w.lineStats[l.id]?.bus; return b && !b.ferry ? [{ line: l.num, stops: b.stops }] : []; }));
+      // T-4147: a route drawn ahead replaces the line's, with no stops (the sim places them) until the world holds it
+      for (const [num, o] of this.over ?? []) {
+        const i = next.findIndex((x) => x.id === num), had = i >= 0 ? next[i] : null;
+        if ((!had && o.colour === undefined) || hide.has(num)) continue;
+        const line: BusSource = { id: num, colour: o.colour ?? had!.colour, built: had?.built ?? false, route: o.route, street: [], stops: [], stopIds: [], transfers: [], ferry: !!o.ferry || !!had?.ferry, brt: had?.brt ?? false, lanes: [], spurs: o.ferry?.spurs ?? [], marks: o.ferry?.marks ?? [], stopS: null, oneWay: false, ways: {} };
+        if (i >= 0) next[i] = line;
+        else next.push(line);
+      }
+      // T-2992: a plain stop within demand's merge of another line's stop at a train station
+      const links = stopLinksOf(w.save.lines.flatMap((l) => { const b = w.lineStats[l.id]?.bus; return b && !b.ferry ? [{ line: l.num, stops: b.stops }] : []; }));
       const byNum = new Map(next.map((x) => [x.id, x]));
       for (let i = 0; i + 4 < links.length; i += 5) byNum.get(links[i])?.transfers.push(links[i + 1], links[i + 2], links[i + 3], links[i + 4]);
+      // T-3890: the connectors between stops that connect, both lines drawn
+      for (const k of busPlaces(w).links) {
+        const la = byNum.get(k.a.line), lb = byNum.get(k.b.line);
+        if (la && lb) nextLinks.push({ at: [k.a.lng, k.a.lat, k.b.lng, k.b.lat], lines: [k.a.line, k.b.line], stops: [k.a.id, k.b.id], bp: !la.built || !lb.built, walk: k.walk });
+      }
+      // T-4079: a BRT station's joins with no passage, lit with the station's stop (its id the station's node)
+      for (const [a, b] of brtJoins(w, dotGroups.peek()?.members.values() ?? [])) nextLinks.push({ at: [a.lng, a.lat, b.lng, b.lat], lines: [-2, -2], stops: [a.num, b.num], bp: !a.built || !b.built, walk: true });
     }
     const was = this.lines;
     const sameS = (a: number[][] | null, b: number[][] | null) => a === b || (!!a && !!b && a.length === b.length && a.every((s, k) => sameNums(s, b[k])));
-    if (was.length === next.length && was.every((x, i) => {
+    const sameLinks = this.linkSrc.length === nextLinks.length && this.linkSrc.every((x, i) => sameNums(x.at, nextLinks[i].at) && sameNums(x.stops, nextLinks[i].stops) && x.bp === nextLinks[i].bp);
+    if (sameLinks && was.length === next.length && was.every((x, i) => {
       const y = next[i];
-      return x.id === y.id && x.colour === y.colour && x.built === y.built && x.oneWay === y.oneWay && sameNums(x.route, y.route) && sameNums(x.street, y.street) && sameNums(x.stops, y.stops) && sameNums(x.transfers, y.transfers) && sameNums(x.spurs, y.spurs) && sameNums(x.marks, y.marks) && sameS(x.stopS, y.stopS);
+      return x.id === y.id && x.route === y.route && x.stopS === y.stopS && x.lanes === y.lanes && x.street === y.street && x.stops === y.stops && x.marks === y.marks && x.spurs === y.spurs && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNums(x.transfers, y.transfers) || x.id === y.id && x.colour === y.colour && x.built === y.built && x.brt === y.brt && x.oneWay === y.oneWay && sameNums(x.lanes, y.lanes) && sameNums(x.route, y.route) && sameNums(x.street, y.street) && sameNums(x.stops, y.stops) && sameNums(x.transfers, y.transfers) && sameNums(x.spurs, y.spurs) && sameNums(x.marks, y.marks) && sameS(x.stopS, y.stopS);
     })) return false;
     this.lines = next;
+    this.linkSrc = nextLinks;
+    this.links = nextLinks.filter((k) => !k.walk).length;
+    this.walks = nextLinks.length - this.links;
     this.transfers = next.reduce((n, l) => n + l.transfers.length / 4, 0);
     this.byId = new Map(next.map((l) => [l.id, l]));
     this.built = null;
@@ -528,10 +694,11 @@ export class BusLayer {
 
   private local(a: Anchor): Built {
     if (this.built && this.built.a === a) return this.built;
-    let nSeg = 0, nStop = 0;
+    let nSeg = this.linkSrc.length, nStop = 0;
     for (const l of this.lines) {
       nSeg += l.route.length / 2 - 1 + l.spurs.length / 4 + l.transfers.length / 4;
       nStop += l.street.length / 2 + l.stops.length / 3;
+      for (let k = 0; k + 1 < l.lanes.length; k += 2 + 2 * l.lanes[k + 1]) nSeg += Math.max(0, l.lanes[k + 1] - 1);
     }
     const seg = new Float32Array(nSeg * 4), info = new Float32Array(nSeg * 4);
     const rings: number[] = [], ends: number[] = [], ringLine: number[] = [], endLine: number[] = [];
@@ -591,8 +758,39 @@ export class BusLayer {
       for (let i = 0; l.id !== this.muted && i + 3 < l.transfers.length; i += 4) {
         const [x0, y0] = toLocal(l.transfers[i], l.transfers[i + 1], a), [x1, y1] = toLocal(l.transfers[i + 2], l.transfers[i + 3], a);
         seg.set([x0, y0, x1, y1], at * 4);
-        info.set([l.id, FLAG_TRANSFER, 0, 0], at * 4);
+        info.set([l.id, FLAG_TRANSFER, -1, 0], at * 4);
         at++;
+      }
+    }
+    // T-3890: the connectors, after them; each one's place in `linkStops` in its colour slot
+    const linkStops: number[] = [];
+    for (const k of this.linkSrc) {
+      if (k.lines.includes(this.muted)) continue;
+      const [x0, y0] = toLocal(k.at[0], k.at[1], a), [x1, y1] = toLocal(k.at[2], k.at[3], a);
+      seg.set([x0, y0, x1, y1], at * 4);
+      info.set([-5, FLAG_TRANSFER | (k.bp ? FLAG_BLUEPRINT : 0), linkStops.length / 2, 0], at * 4);
+      linkStops.push(k.stops[0], k.stops[1]);
+      at++;
+    }
+    // T-3944: the BRT lanes, last; each run's dashes carried on across its points
+    const laneFirst = at;
+    for (const l of this.lines) {
+      if (l.id === this.muted) continue;
+      const v = l.lanes, col = pack(l.colour);
+      for (let k = 0; k + 1 < v.length; k += 2 + 2 * v[k + 1]) {
+        const kind = v[k], n = v[k + 1], flags = FLAG_LANE | (kind < 2 ? FLAG_BLUEPRINT : 0) | (kind === 1 ? FLAG_LANE_FREE : 0);
+        let px = 0, py = 0, run = 0;
+        for (let i = 0; i < n; i++) {
+          const [x, y] = toLocal(v[k + 2 + 2 * i], v[k + 3 + 2 * i], a);
+          if (i > 0) {
+            seg.set([px, py, x, y], at * 4);
+            info.set([l.id, flags, col, run], at * 4);
+            run += Math.hypot(x - px, y - py);
+            at++;
+          }
+          px = x;
+          py = y;
+        }
       }
     }
     // T-2991: a one-way loop's arrows, one every ONE_WAY_STEP_M * ARROW_SPREAD along its route
@@ -623,7 +821,7 @@ export class BusLayer {
       stopId: Int32Array.from([...idRings, ...idEnds, ...idSRings, ...idSEnds]),
       stopWay: Float32Array.from([...wRings, ...wEnds, ...wSRings, ...wSEnds]),
       stopEnd: Uint8Array.from([...ringLine.map(() => 0), ...endLine.map(() => 1), ...sRingLine.map(() => 0), ...sEndLine.map(() => 1)]),
-      k, cum, range, stopAlong: new Map(), arrows: new Float32Array(arrows),
+      k, cum, range, stopAlong: new Map(), arrows: new Float32Array(arrows), linkStops, laneFirst,
     };
     return this.built;
   }
@@ -711,6 +909,7 @@ export class BusLayer {
     const bus = s.wLine * WIDTH_SHARE * (s.paint === "level" ? LEVEL_WIDTH_SHARE : 1);
     const u = this.su;
     gl.useProgram(this.segProg);
+    gl.uniform1i(this.su.u_no_bp, hidden.blueprints ? 1 : 0);
     setCamera(gl, u, lc);
     gl.uniform2f(u.u_viewport, vp[0], vp[1]);
     gl.uniform1i(u.u_sel, s.sel);
@@ -731,12 +930,19 @@ export class BusLayer {
     gl.uniform1f(u.u_xfer_w, TRANSFER_PX * dpr);
     gl.uniform3fv(u.u_xfer_rgb, rgbf(s.shades.mapInk));
     gl.uniform1f(u.u_xfer_alpha, TRANSFER_ALPHA);
+    // T-3890: the connectors of the hovered and the selected stop's places, lit
+    const lit = new Set(s.litStops), on: number[] = [];
+    for (let i = 0; i < b.linkStops.length && on.length < LIT_LINKS; i += 2) if (lit.has(b.linkStops[i]) || lit.has(b.linkStops[i + 1])) on.push(i / 2);
+    const litLinks = new Int32Array(LIT_LINKS).fill(-1);
+    litLinks.set(on);
+    gl.uniform1iv(u.u_lit_links, litLinks);
+    gl.uniform1i(u.u_lit_links_n, on.length);
     gl.bindVertexArray(this.segVao);
     // The selected line's corridor as an outline of its union (T-1490): the stencil gets 1 inside the
     // corridor widened by half the outline and 0 inside it narrowed by half, so what stays 1 is a ring
     // along the edge, however the segments and caps overlap; the colour pass then draws the ring once
     // (the stencil goes to 0 where it draws).
-    if (this.byId.has(s.sel) && s.sel !== this.muted && !this.byId.get(s.sel)!.ferry && (gl.getParameter(gl.STENCIL_BITS) ?? 0) > 0) {
+    if (this.byId.has(s.sel) && s.sel !== this.muted && !this.byId.get(s.sel)!.ferry && (s.stencil ?? (gl.getParameter(gl.STENCIL_BITS) ?? 0) > 0)) {
       const edge = 2 * CORRIDOR_M * (b.k.get(s.sel) ?? 1) * pxPerUnitAt(zoom) * dpr, half = 0.5 * OUTLINE_PX * dpr;
       gl.uniform1i(u.u_pass, 2);
       gl.uniform1i(u.u_only, s.sel);
@@ -772,12 +978,23 @@ export class BusLayer {
     body(-1);
     // the selected line again over the rest, as the rail lines' (renderer.ts)
     if (this.byId.has(s.sel)) body(-2);
+    // T-3944: the BRT lanes round their lines, in the line view and the Speed and Profit ones, from where the ends show
+    if (b.laneFirst < b.count && !this.traffic && s.paint !== "level" && zoom >= BUS_END_ZOOM) this.drawLanes(b, s, bus, dpr, zoom);
+    // the dashed transfer lines and connectors over the lines and lanes, so they show where they lie along a line; the stops are drawn after
+    if (zoom >= BUS_RING_ZOOM) {
+      gl.uniform1i(u.u_only, -3);
+      gl.uniform1f(u.u_width, bus);
+      gl.uniform1i(u.u_pass, 1);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.count);
+    }
+    const ringR = Math.max(MIN_RING_PX * dpr, bus * RING_SHARE), endR = Math.max(MIN_RING_PX * 1.25 * dpr, bus * END_SHARE);
     gl.bindVertexArray(null);
     // T-2991: one-way arrows, in the line view only
     this.arrows = b.arrows.length / ARROW_STRIDE;
     if (this.arrows && zoom >= ARROW_ZOOM && !s.paint) {
       const a = this.au, mPx = pxPerUnitAt(zoom) * kAtY(0, b.a) * dpr;
       gl.useProgram(this.arrowProg);
+      gl.uniform1i(this.au.u_no_bp, hidden.blueprints ? 1 : 0);
       setCamera(gl, a, lc);
       gl.uniform2f(a.u_viewport, vp[0], vp[1]);
       gl.uniform3f(a.u_size, 0.5 * bus, 0.5 * bus + Math.max(ARROW_BARB_PX * dpr, ARROW_BARB_SHARE * bus), s.casing * CASING_SHARE);
@@ -796,27 +1013,83 @@ export class BusLayer {
     this.style = s;
     const rings = zoom >= BUS_RING_ZOOM, ends = zoom >= BUS_END_ZOOM;
     if (ends && b.stopCount) {
-      const ringR = Math.max(MIN_RING_PX * dpr, bus * RING_SHARE), endR = Math.max(MIN_RING_PX * 1.25 * dpr, bus * END_SHARE);
-      this.stopPass(lc, vp, s, bus, ringR, endR, rings, this.stopVao, b.plainCount);
+      this.litAt = [];
+      if (s.litStops.length) {
+        const lit = new Set(s.litStops);
+        for (let i = 0; i < b.stopCount && this.litAt.length < LIT_STOPS; i++) if (lit.has(b.stopId[i])) this.litAt.push(i);
+      }
+      this.stopPass(lc, vp, s, bus, ringR, endR, rings, this.stopVao, b.plainCount, 0);
       this.last = { rings, ends, ringR: ringR / dpr, endR: endR / dpr };
     }
   }
 
   private style: BusStyle | null = null;
 
+  /** T-3944: the lanes as a band round each line's casing, drawn through the stencil as the corridor's outline is,
+   * so a band is whole across the joints of its segments: the stencil gets 1 inside the band's outer edge and 0
+   * inside its inner one, then the colour pass draws where it is 1, once. Each kind with its own band; without a
+   * stencil a segment's band is cut out of its own middle only. */
+  private drawLanes(b: Built, s: BusStyle, bus: number, dpr: number, zoom: number) {
+    const gl = this.gl!, u = this.su;
+    const stencil = s.stencil ?? (gl.getParameter(gl.STENCIL_BITS) ?? 0) > 0;
+    gl.uniform1i(u.u_pass, 5);
+    gl.uniform1i(u.u_only, -1);
+    gl.uniform1f(u.u_width, bus);
+    gl.uniform3fv(u.u_lane_rgb, rgbf(s.shades.brtLane));
+    gl.uniform1f(u.u_lane_period, LANE_PERIOD_M * kAtY(0, b.a) * pxPerUnitAt(zoom) * dpr);
+    const casing = s.casing * CASING_SHARE, rail = Math.max(dpr, s.railShare * bus), t = LANE_PX * dpr;
+    const band = Math.max(LANE_BP_PX * dpr, LANE_BP_SHARE * bus);
+    gl.uniform1f(u.u_lane_edge, rail);
+    // each band's inner and outer edges as widths beyond the line's own (negative: inside its colour)
+    const inset = LANE_INSET_PX * dpr, bands: [number, number, number][] = [[0, casing, casing + 2 * band], [2, casing + 2 * (band - rail), casing + 2 * band]];
+    if (bus * BRT_WIDTH >= LANE_MIN_PX * dpr) bands.unshift([1, -2 * (inset + t), -2 * inset]);
+    for (const [kind, inner, outer] of bands) {
+      gl.uniform1i(u.u_lane_kind, kind);
+      gl.uniform1f(u.u_lane_in, stencil ? -1e6 : inner);
+      if (stencil) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.clearStencil(0);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        gl.colorMask(false, false, false, false);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+        for (const [ref, add] of [[1, outer], [0, inner]] as const) {
+          gl.stencilFunc(gl.ALWAYS, ref, 0xff);
+          gl.uniform1f(u.u_add, add);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.count);
+        }
+        gl.colorMask(true, true, true, true);
+        gl.stencilFunc(gl.EQUAL, 1, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.ZERO);
+      }
+      gl.uniform1f(u.u_add, outer);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, b.count);
+      if (stencil) gl.disable(gl.STENCIL_TEST);
+    }
+  }
+
   /** T-2948: the stops at train stations, over the stations the renderer has drawn since `draw`, so
    * the station's mark and the line's stop both read. Nothing when `draw` drew no stops. */
   drawStationStops(lc: LocalCamera, vp: readonly [number, number], dpr: number) {
     const b = this.built, s = this.style, L = this.last;
     if (!this.gl || !this.stopProg || !b || !s || !L || b.stopCount === b.plainCount || this.onGpu !== b) return;
-    this.stopPass(lc, vp, s, s.wLine * WIDTH_SHARE, L.ringR * dpr, L.endR * dpr, L.rings, this.stationStopVao, b.stopCount - b.plainCount);
+    this.stopPass(lc, vp, s, s.wLine * WIDTH_SHARE, L.ringR * dpr, L.endR * dpr, L.rings, this.stationStopVao, b.stopCount - b.plainCount, b.plainCount);
   }
 
-  private stopPass(lc: LocalCamera, vp: readonly [number, number], s: BusStyle, bus: number, ringR: number, endR: number, rings: boolean, vao: WebGLVertexArrayObject | null, count: number) {
+  /** T-3890: the lit stops' places in the stops' buffer, from the last draw */
+  private litAt: number[] = [];
+  private litList32 = new Int32Array(LIT_STOPS);
+
+  private stopPass(lc: LocalCamera, vp: readonly [number, number], s: BusStyle, bus: number, ringR: number, endR: number, rings: boolean, vao: WebGLVertexArrayObject | null, count: number, base: number) {
     if (!count) return;
     const gl = this.gl!, p = this.pu;
     gl.useProgram(this.stopProg);
+    gl.uniform1i(this.pu.u_no_bp, hidden.blueprints ? 1 : 0);
     setCamera(gl, p, lc);
+    this.litList32.fill(-1);
+    this.litList32.set(this.litAt);
+    gl.uniform1iv(p.u_lit_stops, this.litList32);
+    gl.uniform1i(p.u_lit_stops_n, this.litAt.length);
+    gl.uniform1i(p.u_base, base);
     gl.uniform2f(p.u_viewport, vp[0], vp[1]);
     gl.uniform2f(p.u_r, ringR, endR);
     gl.uniform3fv(p.u_rail_rgb, s.rail);
@@ -827,26 +1100,6 @@ export class BusLayer {
     gl.uniform1f(p.u_keep, rightHand.peek() ? 1 : -1);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
     gl.bindVertexArray(null);
-  }
-
-  /** T-2949: the lines with a stop under the pointer (CSS px), in line order: the stop drawn there and
-   * any other line's stop drawn on top of it. Empty where no stop is. */
-  linesStoppingAt(ov: Overlay, px: number, py: number): { lines: number[]; stop: number } {
-    const L = this.last, b = this.built, out = { lines: [] as number[], stop: -1 };
-    if (!L || !b || !this.stopAt(ov, px, py)) return out;
-    const r = Math.max(L.ringR, L.endR) + 3, p = SCRATCH;
-    for (const l of this.lines) {
-      for (let i = 0; i + 2 < l.stops.length; i += 3) {
-        const [x, y] = toLocal(l.stops[i], l.stops[i + 1], b.a);
-        ov.toScreenInto(x, y, p, 0);
-        if ((p[0] - px) ** 2 + (p[1] - py) ** 2 <= r * r) {
-          out.lines.push(l.id);
-          if (out.stop < 0) out.stop = l.stopIds[i / 3];
-          break;
-        }
-      }
-    }
-    return out;
   }
 
   /** The bus line under the pointer (CSS px), or -1. */
@@ -915,11 +1168,18 @@ export class BusLayer {
   private widthsFor: Built | null = null;
   private wBuf: WebGLBuffer | null = null;
 
-  /** Per route segment the Traffic view's width share (1 outside it). */
+  /** Per route segment the Traffic view's width share (1 outside it, `BRT_WIDTH` on a BRT line). */
   private segWidths(b: Built): Float32Array {
     const out = new Float32Array(b.count).fill(1);
+    for (let i = b.laneFirst; i < b.count; i++) if (this.byId.get(b.info[i * 4])?.brt) out[i] = BRT_WIDTH;
     const t = this.traffic;
-    if (!t) return out;
+    if (!t) {
+      for (const l of this.lines) {
+        const r = l.brt && b.range.get(l.id);
+        if (r) out.fill(BRT_WIDTH, r[0], r[0] + r[1]);
+      }
+      return out;
+    }
     for (const [line, ws] of t) {
       const r = b.range.get(line);
       const stops = r && this.stopsAlong(b, line);
@@ -1086,13 +1346,18 @@ export function busLineTip(w: WorldView, line: number, rows: TipLine[] = []): Ti
   const b = l ? w.lineStats[l.id]?.bus : undefined, built = b ? b.built : true;
   const name = nameRow(w, line);
   if (typeof name !== "string") name.append(vehicleIcon(b?.ferry ? "ferry" : "bus"));
-  return built ? [name, ...rows] : [name, t("busLayer.notRunning")];
+  // T-3944: what the blue band round it is
+  const bp = b && !b.ferry && b.lanes.length > 0 && b.lanes[0] < 2 ? [t("busLayer.brtBlueprint")] : [];
+  return built ? [name, ...bp, ...rows] : [name, t("busLayer.notRunning"), ...bp];
 }
 
-/** The tag for one of its stops. */
+/** The tag for one of its stops: the line, then the other bus lines stopping at its place (T-3890). */
 export function busStopTip(w: WorldView, line: number, end: boolean, stop?: number, ov?: Overlay): TipLine[] {
   const l = w.save.lines.find((x) => x.num === line);
   const way = l && stop !== undefined && stop >= 0 ? w.lineStats[l.id]?.oneWayAt[String(stop)] : undefined;
   const at = way !== undefined && ov ? l && w.lineStats[l.id]?.bus?.stops.find((x) => x.id === stop) : undefined;
-  return [end ? t("busLayer.endOfLine") : t("busLayer.busStop"), nameRow(w, line, at && ov && way !== undefined ? headingAtPlane(ov, at.x, at.y, way) : null)];
+  const others = stop !== undefined && stop >= 0 ? [...new Set(busPlaceOf(w, stop)?.stops.map((s) => s.line) ?? [])].filter((n) => n !== line) : [];
+  // T-4080: a stop the player named shows its name where the tag says "Bus stop"
+  const own = !end && stop !== undefined && stop >= 0 ? namedBusStops(w).get(String(stop)) : undefined;
+  return [end ? t("busLayer.endOfLine") : own ?? t("busLayer.busStop"), nameRow(w, line, at && ov && way !== undefined ? headingAtPlane(ov, at.x, at.y, way) : null), ...others.map((n) => nameRow(w, n))];
 }

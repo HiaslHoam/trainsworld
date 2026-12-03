@@ -18,7 +18,7 @@ agent judgement (docs/world-run.md "Running the pipeline"; design notes/T-535.md
              --no-join        stop after the regions: gated rows stay registered, status "gated",
                               for one `join` once every parallel run is done (T-786)
              --build-only     download, read and build only: rows stay "built", for a later run
-                              to gate (a rented machine's wave, T-1065; docs/aws.md)
+                              to gate (once a rented machine's wave, T-1065)
              --keep-downloads keep the region's .osm.pbf and OSM caches
              --coarse T       4 km blocks where every 2 km zone makes under T trip ends a weekday
                               (T-852, coarse_zones.py, a step before routes); off by default
@@ -32,7 +32,7 @@ see the solve's changes.
 
 A run goes a region at a time: rows sharing a Geofabrik extract, chained, in plan order. For each:
 download (or reuse) and read its extracts, then per row build_city, places, routes, merge_cells,
-nocar, everyday_rates (status "built"); meanwhile the gate on the built rows in chunks (T-1978),
+everyday_rates (status "built"); meanwhile the gate on the built rows in chunks (T-1978),
 each registered with its market pack against a snapshot taken before the chunk (status "shipped",
 or "parked" with the failing checks, unregistered again); then the region's downloads are deleted.
 The next region downloads and reads while this one builds (T-1980, one ahead). After the last
@@ -81,9 +81,8 @@ HERE = Path(os.path.dirname(os.path.abspath(__file__)))
 REAL = HERE.parent
 MAPS = REAL.parent
 OSM = REAL / "data/raw/osm"
-GEOFABRIK = "https://download.geofabrik.de/{}-latest.osm.pbf"
 UA = {"User-Agent": "trainworld-pipeline/0.1 (rail game data build; python-requests)"}
-BUILD_STEPS = ["build", "stations", "places", "routes", "merge", "nocar", "everyday"]
+BUILD_STEPS = ["build", "stations", "places", "routes", "merge", "everyday"]
 VITE_FILES = (".json", ".bin", ".boundary.geojson", ".places.json", ".market.json")  # vite.config.ts copies these
 CACHES = (".points.fgb", ".stations.fgb", ".areas.fgb", ".water.fgb", ".ways2.npz")  # an extract's OSM caches
 QUIET_S = 1200  # a step whose log has not grown this long dumps its stack into the log (T-764)
@@ -263,9 +262,19 @@ def step_main(argv):
     if not name.startswith("@"):
         return run_main(name, args)
     out = {"@read_extract": read_extract, "@groups": groups_of,
-           "@preview": preview}[name](args)
+           "@preview": preview, "@corridors": corridors_file}[name](args)
     if out is not None:
         print("RESULT " + json.dumps(out))
+
+
+def corridors_file(args):
+    """T-4199: the market's corridor file (tools/corridor_file.mjs) over the run root's rows, drives and demand WASM."""
+    root = Path(os.environ.get("TW_RUN_ROOT") or REAL)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    r = subprocess.run(["node", str(root / "tools/corridor_file.mjs"), "--strict", "--need-drives", *args], cwd=str(root.parent),
+                       stdout=sys.stdout, stderr=subprocess.STDOUT, creationflags=flags)
+    if r.returncode:
+        raise SystemExit(r.returncode)
 
 
 def step_help(name):
@@ -273,7 +282,7 @@ def step_help(name):
     or running it. Whatever flags the step parses itself, it never gets to see the help flag."""
     print(f"world_run.py step {name} [args...]")
     if name.startswith("@"):
-        print("a runner piece (@read_extract, @groups, @preview); see its function in world_run.py")
+        print("a runner piece (@read_extract, @groups, @preview, @corridors); see its function in world_run.py")
         return
     path = next((p for d in (HERE, REAL / "checks") for p in [d / (name + ".py")] if p.exists()), None)
     if path is None:
@@ -1097,16 +1106,18 @@ class Run:
     def downloads(self, exs, admin):
         """Each extract whose caches are not all on disk, unless its .osm.pbf is: four tries."""
         import requests
+        import geofabrik
         failed = {}
         for e in exs:
             stem = str(OSM / e.replace("/", "_"))
             need = CACHES + ((".admin.fgb",) if e in admin else ())
             if all(Path(stem + c).exists() for c in need) or Path(stem + ".osm.pbf").exists():
                 continue
-            path, url = Path(stem + ".osm.pbf"), GEOFABRIK.format(e)
+            path = Path(stem + ".osm.pbf")
             for attempt in range(4):
                 t = time.time()
                 try:
+                    url = geofabrik.url(e)
                     with requests.get(url, headers=UA, timeout=600, stream=True) as r:
                         r.raise_for_status()
                         with open(str(path) + ".part", "wb") as f:
@@ -1115,7 +1126,7 @@ class Run:
                     os.replace(str(path) + ".part", path)
                     print(f"    downloaded {e}: {path.stat().st_size / 1e6:.0f} MB in {time.time() - t:.0f} s", flush=True)
                     break
-                except (requests.RequestException, OSError) as x:
+                except (requests.RequestException, OSError, RuntimeError) as x:
                     print(f"    download {e} try {attempt + 1}: {type(x).__name__} {x}", flush=True)
                     if attempt == 3:
                         failed[e] = f"download failed: {type(x).__name__} {x}"
@@ -1139,7 +1150,7 @@ class Run:
         cmds = {"build": ("build_city", [cid] + (["--coarse-next"] if self.o.get("coarse") else [])), "stations": ("pack_gate", ["stations", cid, "--extracts", ex]),
                 "places": ("places", [cid]),
                 "routes": ("routes", [cid, "--extracts", ex, "--workers", str(self.threads), "--keep-pbf"]),
-                "merge": ("merge_cells", [cid]), "nocar": ("nocar", [cid]), "everyday": ("everyday_rates", [cid]),
+                "merge": ("merge_cells", [cid]), "everyday": ("everyday_rates", [cid]),
                 "coarse": ("coarse_zones", [cid, "--under", str(self.o.get("coarse"))])}
         # T-852: the coarse grid re-solves the gravity before the routes are made for its zones
         order = BUILD_STEPS if not self.o.get("coarse") else [x for s in BUILD_STEPS for x in (["coarse", s] if s == "routes" else [s])]
@@ -1481,6 +1492,12 @@ class Run:
                 print(f"  warning: zone search aliases not rebuilt: {str(tail)[-200:]}", flush=True)
         except Exception as e:
             print(f"  warning: zone search aliases not rebuilt: {e}", flush=True)
+        try:  # T-4004: the world name index search finds far towns with; a failure only leaves it as it was
+            ok, _, tail = self.step("place_index", [], f"{L}.placeindex.log")
+            if not ok:
+                print(f"  warning: place name index not rebuilt: {str(tail)[-200:]}", flush=True)
+        except Exception as e:
+            print(f"  warning: place name index not rebuilt: {e}", flush=True)
 
     def market_step(self, ids, L):
         """The join's market and trips step for `ids` (registry order). Its limit grows with the registry,
@@ -1508,6 +1525,13 @@ class Run:
         if not ok:
             self.report.setdefault("problems", []).append(
                 f"routed drives not rebuilt, so the new zones take the drive rule (again: world_run.py step market_drives build): {str(tail)[-300:]}")
+        # T-4199: the market's corridor file for the rows and drives now (a stale one only makes loads slower)
+        ok, _, tail = self.step("@corridors", [], f"{L}.corridors.log", threads=1, limit=600)
+        if not ok:
+            self.report.setdefault("problems", []).append(
+                f"MARKET CORRIDOR FILE NOT MADE (a stale fareBits.json, no drives or a script failure): browsers would refuse it, so loads work the corridors out at the old speed; "
+                f"fix it before a publish (again: world_run.py step @corridors): {str(tail)[-300:]}")
+            print("PROBLEM: market corridor file not made; see the report's problems", flush=True)
 
     def market_only(self):
         """T-2777: a failed join's market and trips step again, on its own. The ids are the join's own

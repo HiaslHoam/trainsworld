@@ -16,8 +16,20 @@ pub const BUS_CARS: f32 = 1.0 / 3.0;
 /// lines to the old bus, minded from 56 and full at 80. The penalty then rises over the same share
 /// of the rated load as a train's.
 pub const BUS_CROWD_START: f32 = 0.85;
+/// Perceived minutes per real minute in a bus's or BRT bus's seat, against 1 on a train or tram (Anita 2026-11-24,
+/// T-4224: "a 1.1x bus minute mult, can maybe adjust more later"). Crowding multiplies it.
+pub const BUS_RIDE_WEIGHT: f32 = 1.1;
+/// The least a bus line's expected wait counts, however often it runs (Anita 2026-11-24, T-4224: "waits at least 2
+/// minutes"). A line's headway counts as at least twice this, which is also what its boarding share is worked from.
+pub const BUS_MIN_WAIT_MIN: f32 = 2.0;
 /// A tram section's share of a rail car's riders (T-2926; `track::params` `riders_scale` of the tram kinds).
 pub const TRAM_CARS: f32 = 0.75;
+/// T-4079: a bus stop's walks to change reach this far, m, against `Params::xfer_walk_m` (300) between
+/// stations: at 300 m a dense bus network's stops all joined (notes/T-4079.md).
+pub const BUS_WALK_M: f32 = 150.0;
+/// T-4079 (Anita 2026-11-23): a change on foot with no passage at a bus stop or BRT station takes this many real
+/// minutes more than its walk, so a passage there saves one minute.
+pub const CONNECTION_MIN: f32 = 1.0;
 
 #[derive(Clone)]
 pub struct Network {
@@ -64,6 +76,9 @@ pub struct Network {
     /// Station pairs joined by a passage (T-1281), smaller first, sorted: a change between them
     /// walks the straight line at `PASSAGE_MPS` (`build_graph`). Empty: none.
     pub st_passage: Vec<[u32; 2]>,
+    /// Station pairs the player separated (T-4048), smaller first, sorted: no walk joins them
+    /// (`build_graph`). Empty: none.
+    pub st_apart: Vec<[u32; 2]>,
     /// Bus corridors (T-1464): per bus stop that is no train station, the stretch of its route whose
     /// homes walk to the route and ride from it (`Catch`). Empty: no buses.
     pub catches: Vec<Catch>,
@@ -76,6 +91,15 @@ pub struct Network {
     /// line's two directions stop at different platforms (one-way track): the platform on the
     /// return run's own track. Empty: every reverse stop at the listed stop's station.
     pub back_stops: Vec<u32>,
+    /// T-3888: per line, whether it is a ferry, whose trips pay no stairs (`Params::train_in_min`).
+    /// Empty: none is.
+    pub line_pier: Vec<bool>,
+    /// T-4041: per stop (parallel to `line_stops`), whether it is a tram stop on the street, where a
+    /// trip pays no boarding cost (both runs take the listed stop's). Empty: none is.
+    pub stop_street: Vec<bool>,
+    /// T-4094: the walks of bus stops merged along lines (`busmerge::Walks`), measured between their real
+    /// stops; None with none merged.
+    pub bus_walks: Option<std::sync::Arc<super::busmerge::Walks>>,
 }
 
 /// A bus stop's stretch of route (T-1464): its demand station and the stretch as points in the
@@ -102,6 +126,19 @@ impl Network {
     pub fn bus_only(&self, s: usize) -> bool {
         self.st_bus.get(s).copied().unwrap_or(false)
     }
+    /// T-4079: how far riders walk to change between stations `a` and `b` outside a complex: `xfer_walk_m`,
+    /// or `BUS_WALK_M` where either is a bus stop only.
+    #[inline]
+    pub fn walk_reach_m(&self, a: usize, b: usize, xfer_walk_m: f32) -> f32 {
+        if self.bus_only(a) || self.bus_only(b) { xfer_walk_m.min(BUS_WALK_M) } else { xfer_walk_m }
+    }
+    /// T-4079: the real minutes a change on foot between `a` and `b` with no passage adds to its walk:
+    /// `CONNECTION_MIN` where either is a bus stop only or a BRT station, else none.
+    #[inline]
+    pub fn connection_min(&self, a: usize, b: usize) -> f32 {
+        let bus = |s: usize| self.bus_only(s) || self.ups(s) & crate::track::upgrades::BRT_STATION != 0;
+        if bus(a) || bus(b) { CONNECTION_MIN } else { 0.0 }
+    }
     /// Whether station `s` is served by tram lines only (T-2926).
     #[inline]
     pub fn tram_only(&self, s: usize) -> bool {
@@ -120,7 +157,28 @@ impl Network {
         self.line_crush.get(l).is_some_and(|&c| c == BUS_CARS * super::api::CRUSH_PER_CAR)
             || self.line_stops[self.line_off[l] as usize..self.line_off[l + 1] as usize].iter().any(|&st| self.bus_only(st as usize))
     }
+    /// T-3888: whether line `l`'s trips can pay the stairs: a train or a tram, not a bus or a ferry
+    /// (`line_pier`).
+    #[inline]
+    pub fn stairs_line(&self, l: usize) -> bool {
+        !self.line_pier.get(l).copied().unwrap_or(false) && !self.bus_line(l)
+    }
+    /// T-4041: whether stop `k` (an index into `line_stops`) is a tram stop on the street (`stop_street`).
+    #[inline]
+    pub fn street_stop(&self, k: usize) -> bool {
+        self.stop_street.get(k).copied().unwrap_or(false)
+    }
+    /// T-3910, T-4041: whether a train or tram trip pays its boarding cost at stop `k`: every stop
+    /// but a tram stop on the street (Anita 11-22: "we can also drop 2+2 boarding cost for street stops").
+    #[inline]
+    pub fn pays_ends(&self, k: usize) -> bool {
+        !self.street_stop(k)
+    }
 }
+
+/// `Network::span`'s marks (T-3332, T-4013), written by the clock worker's `track::span::line_span`.
+pub use crate::track::span::{span_clamped, stop_span};
+
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -227,10 +285,14 @@ pub fn synth_network() -> Network {
         span: vec![],
         st_ups: vec![],
         st_passage: vec![],
+        st_apart: vec![],
         catches: vec![],
         st_bus: vec![],
         st_tram: vec![],
         back_stops: vec![],
+        line_pier: vec![],
+        stop_street: vec![],
+        bus_walks: None,
     };
     for &(name, kind, pts) in LINES {
         let mut stops: Vec<u32> = vec![];

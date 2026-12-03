@@ -131,7 +131,12 @@ DE_FACTO_TAKE = {"RUS": ["UKR"]}
 # contested areas"): a unit of the country with over the share of its area inside the file's polygons is left out
 # whole, one with less stays whole. ISW and AEI's assessed Russian-controlled Ukraine of 2026-09-29: its terms are not
 # an open licence, so it only picks whole units; none of its edges is drawn or shipped
-LEFT_OUT = {"UKR": (RAW / "isw_ukr_control_2026-09-29.geojson", 0.5)}
+LEFT_OUT = {"UKR": (RAW / "isw_ukr_control_2026-09-29.geojson", 0.5),
+            # T-3764, on the same words: Abkhazia and South Ossetia, held by their own governments since 1992-93 and
+            # 2008, left out of Georgia's zones; Natural Earth 4.1.0's breakaway polygons (public domain), cut from
+            # religiondots/data/raw/az/ne_v410_disputed_areas.geojson; share 0.8, since at 0.5 Gori (0.51 inside: geoBoundaries
+            # fills Tskhinvali's missing city unit into it) went too, Gori town with it
+            "GEO": (RAW / "ne_breakaway_geo.geojson", 0.8)}
 # T-2964: a line drawn from a file, which a country's built outlines keep to (osm_units.line_cut): "out" loses the file's
 # land, "in" keeps only it, the row's own plan units added first. The Green Line as COD-AB PSE draws it, East Jerusalem in
 # the West Bank (Anita, 2026-11-10); OSM's relations there are Israel's (its Jerusalem District holds East Jerusalem,
@@ -170,6 +175,44 @@ ZONE_RULES = {"CHN": {"floor": 1_000_000, "cap": 2_500_000, "min_density": 0.0, 
               "PHL": {"floor": 500_000, "cap": 1_500_000, "contiguous": True, "module": "admin_totals", "task": "T-1738"},
               # the default rule; the north-west's people scaled to the 2019 census by district (T-2000)
               "KHM": {"module": "admin_totals", "task": "T-2000"},
+              # the default rule; people scaled to the LSB's 2024 projections by district (GHS-POP about half of
+              # Vientiane's; T-1738)
+              "LAO": {"module": "admin_totals", "task": "T-1738"},
+              # Iran's people spread by the 2016 census by county, in the plan (`plan_people`, Pop.plan_people) and the
+              # builds: GHS-POP gave counties split off a city the city's whole count (Sarvestan 1.74M against 38,114;
+              # T-3763); bakhsh by county (`group_level`); no `plan_units`: the plan state lost 199 of geoBoundaries'
+              # 2,772 units (Bandar Abbas, 0.66M), and its metro rows' ids are the same file's shapeIDs
+              "IRN": {"floor": 500_000, "cap": 1_500_000, "min_density": 0.0, "contiguous": True, "reach": (150.0, 100_000),
+                      "reach_from_people": True, "join_km": 150.0, "fua_whole": 500_000, "group_level": 1,
+                      "module": "admin_totals", "plan_people": "IR", "task": "T-3763"},
+              "IRQ": {"floor": 500_000, "cap": 1_500_000, "min_density": 0.0, "contiguous": True, "reach": (150.0, 100_000),
+                      "reach_from_people": True, "join_km": 150.0, "fua_whole": 500_000, "plan_units": True,
+                      "task": "T-3763"},
+              # Pakistan on Iran's desert rule: at the default 20 a km2 Balochistan's and Gilgit-Baltistan's towns were
+              # dead space (Kharan, Pasni, Ormara, Dalbandin, Aliabad); Balochistan's people scaled to the 2023 census by
+              # district (GHS-POP holds about half of each, `admin_totals` PK) (T-3764)
+              "PAK": {"floor": 500_000, "cap": 1_500_000, "min_density": 0.0, "contiguous": True, "reach": (150.0, 100_000),
+                      "reach_from_people": True, "join_km": 150.0, "fua_whole": 500_000, "plan_units": True,
+                      "module": "admin_totals", "task": "T-3764"},
+              # Bangladesh's unions (geoBoundaries ADM4) by their upazila, as Korea's: union by union the zones were named
+              # "Paurashava" (a town's municipality) and after villages; no `plan_units`, as Iran: the plan state lost 213 of
+              # the file's 5,160 unions (2.27M people, Noakhali's and Cox's Bazar's coasts) (T-3764)
+              "BGD": {"floor": 500_000, "cap": 1_500_000, "contiguous": True, "group_level": 2, "task": "T-3764"},
+              # Afghanistan on Pakistan's desert rule: at the default 20 a km2 the south's and the Wakhan's districts were
+              # dead space, Zaranj's Nimruz among them; `fua_whole` 0.3M: at 0.5M Jalalabad's city district and Behsud,
+              # which wraps it, were two zones (T-3764)
+              "AFG": {"floor": 500_000, "cap": 1_500_000, "min_density": 0.0, "contiguous": True, "reach": (150.0, 100_000),
+                      "reach_from_people": True, "join_km": 150.0, "fua_whole": 300_000, "plan_units": True,
+                      "task": "T-3764"},
+              # the Caucasus's municipalities and rayons with no density floor, as Belarus: at the default 20 a km2 Georgia
+              # left 22 of 68 dead (Borjomi, Sighnaghi, Akhmeta, Dusheti, Oni, Mestia) and Armenia 6 of 39 (Sisian, Meghri,
+              # Vayk); Georgia has no metro row, so no `plan_units` (as Oman). Azerbaijan's people spread by the 2019
+              # census's existing population by rayon in the plan and the builds: GHS-POP put the displaced people of the
+              # districts round Karabakh, whom the census counts at home, on those districts' ruins (T-3764)
+              "GEO": {"min_density": 0.0, "contiguous": True, "task": "T-3764"},
+              "ARM": {"min_density": 0.0, "contiguous": True, "plan_units": True, "task": "T-3764"},
+              "AZE": {"min_density": 0.0, "contiguous": True, "plan_units": True, "module": "admin_totals",
+                      "plan_people": "AZ", "task": "T-3764"},
               # Turkey's ilce with a density floor of 10 a km2: at the default 20, 232 of 973 were dead space and the
               # interior's provincial towns (Erzincan, Cankiri, Kirsehir, Sivas) were zones of 0.1-0.5M in a hole (T-2294);
               # people scaled to the 2022 register by ilce with the Syrians under temporary protection (T-2079);
@@ -281,7 +324,17 @@ ZONE_RULES = {"CHN": {"floor": 1_000_000, "cap": 2_500_000, "min_density": 0.0, 
               # islands with no metro row, so no units in the plan state (no `plan_units`, as Oman); Jamaica's and Saint
               # Lucia's finest units are communities, grouped by parish and quarter (T-3620)
               **{iso: {"contiguous": True, "task": "T-3620", **({"group_level": 0} if iso in ("JAM", "LCA") else {})}
-                 for iso in ("JAM", "TTO", "BHS", "BRB", "LCA", "CUW", "GRD", "VCT", "ABW", "ATG", "DMA", "CYM")}}
+                 for iso in ("JAM", "TTO", "BHS", "BRB", "LCA", "CUW", "GRD", "VCT", "ABW", "ATG", "DMA", "CYM")},
+              # the Guianas on Venezuela's rule, with no metro row (no `plan_units`): coast towns round an empty
+              # interior; Suriname's reach from each unit's centre (from its people, Sipaliwini district, 130,000 km2
+              # of forest villages, was in Paramaribo's zone) (T-3762)
+              **{iso: {"floor": 500_000, "cap": 1_500_000, "min_density": 0.0, "contiguous": True, "reach": (150.0, 100_000),
+                       "reach_from_people": iso != "SUR", "join_km": 150.0, "fua_whole": 500_000, "task": "T-3762"}
+                 for iso in ("GUY", "SUR", "GUF")},
+              # the rest of the Caribbean's islands, as T-3620's; Montserrat with no density floor (the volcano's
+              # exclusion zone is half the island) (T-3762)
+              **{iso: {"contiguous": True, "task": "T-3762", **({"min_density": 0.0} if iso == "MSR" else {})}
+                 for iso in ("GLP", "MTQ", "VIR", "KNA", "SXM", "MAF", "BES", "MSR", "AIA", "VGB", "TCA", "BLM")}}
 # T-3287 (Anita, 2026-11-12): blocs come out whole. In these countries a unit the density test leaves dead is a zone
 # anyway when it sits between built land (`gap_fill.pick`: the line between two towns of 50,000 within 300 km runs
 # 15 km over it, it holds such a town and touches built land, or built land holds 75% of its land border); a pick
@@ -331,7 +384,11 @@ ARCHIPELAGO_KM = 50.0  # with `contiguous`, island zones this near join as one a
 # a zone holding fewer people once grouped is dead space, in every country (T-1984): such zones parked on their own
 # figures (Vietnam's Muong Nhe, 40,000, and Con Dao, 6,800, T-1744; Whyalla, 24,000 between dead LGAs, T-1857)
 ZONE_ALONE_MIN = 50_000
-ALONE_MIN = {}  # a country's own figure, where it needs one
+# a country's own figure, where it needs one: Montserrat (about 4,000 people) and Saba with Sint Eustatius (about 5,000),
+# so a player can go island to island down the Lesser Antilles (T-3762)
+ALONE_MIN = {"MSR": 1_000, "BES": 1_000}
+# the lon/lat box of each `plan_people` config's units: a 1 km tile touching it takes the config's factors (T-3763)
+PLAN_PEOPLE_BOX = {"IR": (44.0, 25.0, 63.4, 39.8), "AZ": (44.7, 38.3, 51.0, 42.0)}
 # T-1999: an island or exclave with no land neighbour in its region can merge with nothing, so it stays a zone down to
 # this (Vieques with Culebra 10,600, Nantucket, Aland, Ceuta, Gorazde shipped); islets below it stay dead space (T-897)
 CUT_OFF_MIN = 10_000
@@ -390,10 +447,18 @@ ARCHETYPE = {"GBR": ("A", "england"), "FRA": ("A", "france"), "DEU": ("A", "germ
              "CHN": ("C", "china"), "KOR": ("C", "korea"), "IND": ("C", "india"),
              "NGA": ("D", "nigeria"), "USA": ("A", "usa"), "PRI": ("C", "usa"), "AUS": ("C", "australia"),
              "IDN": ("C", "admin_totals"), "PHL": ("C", "admin_totals"), "KHM": ("C", "admin_totals"),
-             "NZL": ("C", "admin_totals"),
+             "LAO": ("C", "admin_totals"), "NZL": ("C", "admin_totals"), "IRN": ("C", "admin_totals"),
              "TUR": ("C", "admin_totals"), "MEX": ("C", "mexico"), "COL": ("C", "admin_totals"),
-             "EGY": ("C", "admin_totals"), "ISR": ("C", "admin_totals"), "PSE": ("C", "admin_totals")}
+             "EGY": ("C", "admin_totals"), "ISR": ("C", "admin_totals"), "PSE": ("C", "admin_totals"),
+             "PAK": ("C", "admin_totals"), "AZE": ("C", "admin_totals")}
 NE_FIX = {"KOS": "XKX", "SOL": "SOM", "CYN": "CYP", "SAH": "ESH"}
+# T-3762: territories geoBoundaries lists apart that Natural Earth's countries file folds into another (France's
+# Guadeloupe, Martinique and French Guiana, the Netherlands' Bonaire, Saba and Sint Eustatius): (that country, own alpha-2).
+# They are zoned as their own countries; their land in Natural Earth is the other country's
+NE_INSIDE = {"GLP": ("FRA", "GP"), "MTQ": ("FRA", "MQ"), "GUF": ("FRA", "GF"), "BES": ("NLD", "BQ")}
+# T-3762: such a territory with no geoBoundaries units below ADM0 (geoBoundaries' BES ADM0 is Bonaire alone): that
+# country's Natural Earth land inside the box, lon/lat
+NE_PART = {"BES": (-69.0, 11.5, -62.5, 18.0)}
 
 FWD = Transformer.from_crs("EPSG:4326", "ESRI:54009", always_xy=True)
 INV = Transformer.from_crs("ESRI:54009", "EPSG:4326", always_xy=True)
@@ -476,13 +541,42 @@ class Pop:
         seg = np.asarray(self.pg.decode(fh.read(self.pg.databytecounts[i]), i)[0])
         a = seg.reshape(seg.shape[-3], seg.shape[-2]).astype(np.float32)
         a[a < 0] = 0  # nodata -200
+        self.plan_people(ty, tx, a)
         self.cache[key] = a
         if len(self.cache) > 600:
             self.cache.popitem(last=False)
         return a
 
+    def plan_people(self, ty, tx, a):
+        """A `plan_people` country's pixels scaled in place by their unit's census share over GHSL's (T-3763: Iran,
+        where GHS-POP gave counties split off a city the city's whole count), the country's GHSL total kept."""
+        if getattr(self, "fixes", None) is None:
+            self.fixes = {r["plan_people"]: None for r in ZONE_RULES.values() if r.get("plan_people")}
+            self.fix_box = {k: PLAN_PEOPLE_BOX[k] for k in self.fixes}
+        if not self.fixes:
+            return
+        x0, y1 = self.X0 + tx * self.tw * self.PIX, self.Y0 - ty * self.th * self.PIX
+        box = shapely.box(x0, y1 - self.th * self.PIX, x0 + self.tw * self.PIX, y1)
+        todo = []
+        for k, fx in self.fixes.items():
+            if not box.intersects(to_moll(shapely.box(*self.fix_box[k]))):
+                continue
+            if fx is None:  # the factors read unscaled tiles: none of them kept
+                self.fixes[k] = []
+                fx = plan_factors(self, k)
+                self.cache.clear()
+                self.fixes[k] = fx
+            todo += fx
+        cx = cy = None
+        for g, f in todo:
+            if f == 1.0 or not g.intersects(box):
+                continue
+            if cx is None:
+                cx, cy = np.meshgrid(x0 + (np.arange(a.shape[1]) + 0.5) * self.PIX, y1 - (np.arange(a.shape[0]) + 0.5) * self.PIX)
+            a[contains_xy(g, cx, cy)] *= f
+
     def pixels(self, bounds):
-        """Centres (x, y) and people of the populated pixels in a Mollweide box."""
+        """Centres (x, y) and people of the populated pixels in a Mollweide box (`plan_people` applied)."""
         xmin, ymin, xmax, ymax = bounds
         c0 = max(int(math.floor((xmin - self.X0) / self.PIX)), 0)
         c1 = min(int(math.ceil((xmax - self.X0) / self.PIX)), self.W)
@@ -511,6 +605,33 @@ class Pop:
         return x[m], y[m], p[m]
 
 
+def plan_factors(pop, iso2, clip=True):
+    """[(Mollweide unit polygon, factor)] for an `admin_totals` config: each unit's census share of the country
+    times GHSL's people over all its units, over GHSL's people in the unit (the 1 km grid's, unscaled), so the
+    plan zones on the census's spread and GHSL's total; a unit GHSL leaves empty keeps factor 1. The factors are
+    worked out on the census polygons as they are, then the polygons are cut to the country's own Natural Earth land
+    (`clip`), so a county drawn over the border scales no neighbour's pixels (T-3764: Iran's moved 136 one-km pixels
+    in Afghanistan and 141 in Azerbaijan)."""
+    import admin_totals
+    u = admin_totals.units(iso2)
+    geoms = [polygonal(to_moll(g)) for g in u.geometry]
+    for g in geoms:
+        shapely.prepare(g)
+    ghsl = np.array([float(pop.inside(g)[2].sum()) for g in geoms])
+    census = u.census.to_numpy(float)
+    want = census / census.sum() * ghsl.sum()
+    f = np.where(ghsl > 0, want / np.where(ghsl > 0, ghsl, 1.0), 1.0)
+    log(f"  {iso2} plan people (T-3763): {len(geoms)} units, GHSL {ghsl.sum():,.0f}; factors {np.percentile(f, 10):.2f}-"
+        f"{np.percentile(f, 90):.2f} (10-90%), {int((f < 0.5).sum())} under 0.5")
+    if clip:
+        iso3 = next(k for k, r in ZONE_RULES.items() if r.get("plan_people") == iso2)
+        land = territory_whole(iso3)
+        geoms = [polygonal(g.intersection(land)) if not land.contains(g) else g for g in geoms]
+        for g in geoms:
+            shapely.prepare(g)
+    return list(zip(geoms, f.tolist()))
+
+
 # ---------------------------------------------------------------- sources
 
 def europe_isos():
@@ -525,6 +646,24 @@ def countries():
         code = iso if iso != "-99" else adm
         out.append((NE_FIX.get(adm, NE_FIX.get(code, code)), polygonal(to_moll(g))))
     return out
+
+
+def territory_whole(iso):
+    """A country's Natural Earth land (Mollweide); NE_PART's territory, its piece of the country holding it."""
+    if iso in NE_PART:
+        box = to_moll(shapely.box(*NE_PART[iso]).segmentize(0.1))
+        return polygonal(union_all([g for i, g in countries() if i == NE_INSIDE[iso][0]]).intersection(box))
+    return union_all([g for i, g in countries() if i == iso])
+
+
+def territory_units(iso, whole=None):
+    """[(unit id, name, Mollweide geometry)] of a territory taken whole (no geoBoundaries units): one unit, or in a
+    GB_SPLIT_FAR country one for each cluster of its parts (T-3762: Bonaire, and Saba with Sint Eustatius)."""
+    whole = territory_whole(iso) if whole is None else whole
+    if whole.is_empty:
+        return []
+    parts = far_parts(whole) if iso in GB_SPLIT_FAR else [whole]
+    return [(f"{iso}-ADM0" if k == 0 else f"{iso}-ADM0~{k}", iso, p) for k, p in enumerate(parts)]
 
 
 _NE = []
@@ -796,7 +935,8 @@ GB_CACHE = "t897e"  # bump when gb_units' rules change: the cache beside each fi
 # T-2001: Portugal's ADM3 (115 of 2,905 features, same-named freguesias: Feteira on two Azores islands and the
 # mainland), Sierra Leone's ADM3 (Koya's 18,500 people 152 km away, Maforki) are dissolved too; Indonesia's ADM2
 # is islands (29 of 30) and stays whole
-GB_SPLIT_FAR = {"MYS", "PRT", "SLE"}
+# BES: a territory taken whole (`territory_units`), Bonaire 800 km from Saba and Sint Eustatius (T-3762)
+GB_SPLIT_FAR = {"MYS", "PRT", "SLE", "BES"}
 FAR_PART_KM = 50.0
 # units a country's file draws round its others, split among them (T-2965): Egypt's 14 "Zemam Out" (outside the
 # farmland register, each governorate's desert) hold 4.7M of GHSL's valley-edge villages, just past the kism and
@@ -902,6 +1042,65 @@ def gb_units(meta, iso, adm):
     return absorb(iso, out)
 
 
+def gb_file_units(iso, adm, pop=None, skip=(), url=None):
+    """[(shapeID, name, Mollweide geometry)] of a geoBoundaries file as fetched (from `url` when not on disk), on
+    the de facto lines and with GB_SPLIT_FAR's far parts apart, without gb_units' gap fill (over an hour on
+    Canada's ADM3, T-1239) or its cache; features whose shapeID is in `skip` left out unread (not in GB_SPLIT_FAR's
+    files)."""
+    path = fetch(f"{iso}_{adm}.geojson", url, "geoboundaries") if url else RAW / "geoboundaries" / f"{iso}_{adm}.geojson"
+    gj = json.loads(path.read_text(encoding="utf-8"))
+    if iso in GB_SPLIT_FAR and pop is None:
+        pop = Pop()
+    out = []
+    for f in gj["features"]:
+        if f["geometry"] is None or (iso not in GB_SPLIT_FAR and f["properties"].get("shapeID") in skip):
+            continue
+        g = polygonal(to_moll(shape(f["geometry"])))
+        if g.is_empty or g.bounds[2] - g.bounds[0] > 2.0e7:
+            continue
+        g = de_facto(iso, g)
+        if g is None or g.is_empty:
+            continue
+        uid = f["properties"].get("shapeID") or f"{iso}-{adm}-{len(out)}"
+        for k, piece in enumerate(far_parts(g, pop) if iso in GB_SPLIT_FAR else [g]):
+            out.append((uid if k == 0 else f"{uid}~{k}", f["properties"].get("shapeName") or "", piece))
+    return out
+
+
+def state_lost(st, iso, have, pop=None):
+    """[(unit id, name, Mollweide geometry)] of `iso`'s units at the plan state's level that state.pkl lacks
+    and country_units takes today: the state predates T-2695, which takes a unit of the chosen level that the
+    units taken leave half of (its representative point outside every simplified first-level unit: Buenos
+    Aires's comunas, Egypt's North Coast and Port Suez, T-3660). `have`: the state's units as (id, name,
+    geometry), before ABSORB, by id and position, never by name (Egypt's file has two North Coasts). A unit
+    mostly on another country's land and under a tenth on its own is left out, as de_facto's test (Venezuela's
+    Zona en Reclamacion, which Guyana holds)."""
+    src = st["sources"].get(iso)
+    if not src or src.get("kind") != "geoBoundaries":
+        return []
+    ids = {u[0] for u in have}
+    tree = STRtree([g for _, _, g in have]) if have else None
+    if not _NE:
+        de_facto(iso, shapely.Point(0, 0))
+    ne, netree = _NE
+    out = []
+    for uid, name, g in gb_file_units(iso, src["level"], pop, skip=ids, url=src.get("urls", {}).get(src["level"])):
+        if uid in ids:
+            continue
+        near = tree.query(g, predicate="intersects") if tree is not None else []
+        if len(near) and g.difference(union_all([have[i][2] for i in near])).area < 0.5 * g.area:
+            continue
+        on = [(ne[i][0], g.intersection(ne[i][1]).area) for i in netree.query(g, predicate="intersects")]
+        own = sum(a for c, a in on if c == iso)
+        if sum(a for c, a in on if c != iso) > 0.5 * g.area and own < 0.1 * g.area:
+            continue
+        out.append((uid, name, g))
+    if out:
+        log(f"  {iso}: {len(out)} units the plan state lacks taken from the file (T-2695, T-3660): "
+            f"{', '.join(n or u for u, n, _ in out[:8])}{' ...' if len(out) > 8 else ''}")
+    return out
+
+
 @__import__("functools").lru_cache(maxsize=4)
 def state_units(iso):
     """[(unit id, name, Mollweide geometry)] of the plan state's units of a country (state.pkl, on the
@@ -921,7 +1120,9 @@ def state_units(iso):
             g = de_facto(iso, u.geom)
             if g is not None and not g.is_empty:
                 out.append((u.id, u.name, g))
-    out = absorb(iso, out) + [(u.id, u.name, u.geom) for u in taken_units(st, iso)]
+    # the lost units after ABSORB: another unit in its list moves its Voronoi ties (STRtree order), and so the
+    # shipped units' desert pieces (22 km2 between Kharga and Paris, T-3660)
+    out = absorb(iso, out) + state_lost(st, iso, out) + [(u.id, u.name, u.geom) for u in taken_units(st, iso)]
     return corridor_units(iso, out)[0]
 
 
@@ -1032,8 +1233,8 @@ def country_units(iso, meta, nuts, pop, need, whole=None):
             levels = {a: gb_units(meta, iso, a) for a in adms}
             chosen = None
         elif whole is not None and not whole.is_empty:  # no geoBoundaries (Hong Kong, Macau): the territory whole
-            raw = [(f"{iso}-ADM0", iso, whole)]
-            parents = [[]]
+            raw = territory_units(iso, whole)
+            parents = [[] for _ in raw]
             levels = {"ADM0": raw}
             chosen = "ADM0"
             src = {"kind": "Natural Earth admin 0", "file": "data/raw/world_field/ne_10m_admin_0_countries.zip"}
@@ -1395,6 +1596,25 @@ def piece_name(us):
     return max(us, key=lambda u: u.pop).name
 
 
+def retired_ids():
+    """Ids saves may still name though no row, pack or registry entry has them now (T-3764: Afghanistan's zones took
+    Mariveles' `mri` an hour after a redraw retired it, and eight ids zone-successors.json maps on): the committed
+    registry's, and zone-successors.json's keys. A new row never takes one."""
+    import subprocess
+    out = set()
+    try:
+        head = subprocess.run(["git", "show", "HEAD:trainworld/app/src/game/registry.json"], cwd=ROOT.parent,
+                              capture_output=True, text=True, encoding="utf-8", check=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        out |= {c["id"] for c in json.loads(head)["cities"]}
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as x:
+        log(f"  the committed registry could not be read ({type(x).__name__}); its ids are not kept from new rows")
+    succ = REGISTRY.parent / "zone-successors.json"
+    if succ.exists():
+        out |= set(json.loads(succ.read_text(encoding="utf-8")))
+    return out
+
+
 def make_id(name, used):
     s = "".join(c for c in ascii_name(name).lower() if c.isalpha()) or "xxx"
     s = s + "xxx"
@@ -1419,12 +1639,13 @@ def std_offset(tz):
 # ---------------------------------------------------------------- Geofabrik
 
 def geofabrik():
+    import geofabrik as gf
     gj = json.loads(fetch(*GEOFABRIK).read_text(encoding="utf-8"))
     ex = {}
     for f in gj["features"]:
         pr = f["properties"]
         url = pr["urls"]["pbf"]
-        path = url.split("download.geofabrik.de/")[1].replace("-latest.osm.pbf", "")
+        path = gf.extract_id(url)
         g = polygonal(shape(f["geometry"]))
         ex[pr["id"]] = {"id": pr["id"], "parent": pr.get("parent"), "path": path, "geom": g,
                         "multi": len(pr.get("iso3166-1:alpha2", [])) > 1}
@@ -1589,6 +1810,7 @@ def iso2s():
         key = NE_FIX.get(adm, NE_FIX.get(code, code))
         if a2 != "-99" or key not in out:  # Northern Cyprus (-99) is folded into CYP
             out[key] = a2
+    out.update({k: v[1] for k, v in NE_INSIDE.items()})
     return out
 
 
@@ -1640,6 +1862,7 @@ def finish(st, rows, taken=None, prev=(), others=()):
     keep.sort()
     used = set(st["packs"]) | {c["id"] for c in json.loads(REGISTRY.read_text(encoding="utf-8"))["cities"]}
     used |= {o["id"] for o in prev} | {o["id"] for o in others}
+    used |= retired_ids()
     out, feats, before = [], [], []
     for (n, cid), r in zip(keep, rows):
         m = r["metro"]
@@ -2856,7 +3079,7 @@ def plan_zones(isos3, out_path=None, replan=False):
     ex, kids = geofabrik()
     a2 = iso2s()
     used = set(pk) | {c["id"] for c in json.loads(REGISTRY.read_text(encoding="utf-8"))["cities"]}
-    used |= {r["id"] for r in rows}
+    used |= {r["id"] for r in rows} | retired_ids()
     order = max(r.get("order", 0) for r in rows)
     changes = []
     took_all = {iso: taken_units(st, iso) for iso in isos3}  # before the loop sets the state's units on the de facto lines
@@ -2868,7 +3091,7 @@ def plan_zones(isos3, out_path=None, replan=False):
         # fill_gaps would hand to Canada's shore units)
         if not units or (iso in ZONE_RULES and not ZONE_RULES[iso].get("plan_units")):
             europe, meta = europe_isos()
-            whole = union_all([g for i, g in countries() if i == iso])
+            whole = territory_whole(iso)
             units, got = country_units(iso, meta, load_nuts(europe | {iso}), pop, shapely.Polygon(), whole)
             if not units:
                 raise SystemExit(f"{iso}: no units at NUTS-3 or in geoBoundaries")
@@ -2880,11 +3103,20 @@ def plan_zones(isos3, out_path=None, replan=False):
             units = [u for u in units if u.geom is not None and not u.geom.is_empty]
             if gone:
                 log(f"{iso}: {len(gone)} units held by another country on the ground, left out: {', '.join(gone)}")
+            lost = state_lost(st, iso, [(u.id, u.name, u.geom) for u in units], pop)  # the same as state_units
             if iso in ABSORB:  # the state predates ABSORB (T-2965)
                 geo = {uid: g for uid, _, g in absorb(iso, [(u.id, u.name, u.geom) for u in units])}
                 units = [u for u in units if u.id in geo]
                 for u in units:
                     u.geom = geo[u.id]
+            if lost:  # parents of the unit it shares the longest border with: its own point is in no first-level unit
+                tree = STRtree([u.geom for u in units])
+                for uid, name, g in lost:
+                    k = min(tree.query_nearest(g, all_matches=True),
+                            key=lambda k: -g.boundary.intersection(units[k].geom.buffer(100)).length)
+                    t = Unit(uid, name, iso, g, units[int(k)].parents)
+                    t.pop = float(pop.inside(g)[2].sum())
+                    units.append(t)
         corridor = set()
         if iso in CORRIDORS:  # T-3287: the units a route crosses, cut along its strip, as state_units does
             cut, corridor = corridor_units(iso, [(u.id, u.name, u.geom) for u in units])

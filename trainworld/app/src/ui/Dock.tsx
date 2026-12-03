@@ -20,8 +20,7 @@ import { StationsTab } from "./StationsTab";
 import { SavesPanel, savesOpen } from "./SavesPanel";
 import { SettingsTab } from "./SettingsTab";
 import { NewReplyDot, replyTip } from "./FeedbackPanel";
-import { HelpPanel } from "./HelpPanel";
-import { MareyPanel } from "./inspector/MareyChart";
+import { HelpPanel, HelpTopicPanel } from "./HelpPanel";
 import { SchedulePanel } from "./inspector/SchedulePanel";
 import { StationPanel } from "./inspector/StationPanel";
 import { AdvancedFares } from "./AdvancedFares";
@@ -156,7 +155,7 @@ export function Dock() {
       </nav>
       <SavesPanel />
       <HelpPanel />
-      <MareyPanel />
+      <HelpTopicPanel />
       <SchedulePanel />
       <StationPanel />
       <AdvancedFares />

@@ -25,13 +25,16 @@ import { toggleEditStops } from "../../game/lineActions";
 import { repeatedEdge } from "../../game/repeatTrack";
 import { runsAgainstOneWay } from "../../game/oneWay";
 import { gameStamp } from "../../workers/clockClient";
-import { noteHeadwayLimits, edit, linesAt, say, stationNames, stationsById, stationsByNum, stepLineCars, pendingCars, world, linesById, linesByNum, pairStats, queueStopEdit, rowCount, fleetOf } from "../../game/world";
+import { shown as pendingShown } from "../../game/pending";
+import { noteHeadwayLimits, edit, linesAt, say, stationNames, stationsById, stationsByNum, stepLineCars, pendingCars, world, linesById, linesByNum, pairStats, queueStopEdit, rowCount, fleetOf, lineIndicesAt } from "../../game/world";
 import { CUTS_DEFAULT, periodAt, rowAt } from "../../game/periods";
 import { live } from "../../map/live";
 import { setListHot } from "../../map/hovered";
 import { Alert, Check, Chip, Icon, Row, Segmented, shakeEl, Stepper, SwapLabel } from "../widgets";
 import { PurposeSplit } from "./PurposeSplit";
+import { ONLY_NEXT, ONLY_TIP, OnlyArrow, OnlyIcon } from "./stopOnly";
 import { RelatedStops, useTightTimes } from "./RelatedStops";
+import { RenameStops } from "./RenameStops";
 import { ROUND_MAX, TALL_MAX } from "../../game/relatedLayout";
 import { BusInspector } from "./BusInspector";
 import { locateStation } from "../locate";
@@ -40,14 +43,13 @@ import { useClockQuery } from "../useClockQuery";
 import type { Vehicle } from "../../game/vehicle";
 import { drawnReversed } from "../../game/northUp";
 import { partwayReversals, turnedLine, type TurnRow } from "../../game/turnedLine";
-import { MareyButton } from "./MareyChart";
 import { ScheduleButton } from "./SchedulePanel";
 import { LineProfile } from "./LineProfile";
 import { LineTrains } from "./LineTrains";
 import { LineTopSpeed } from "./LineTopSpeed";
 import { LineFare, LineMoney } from "./LineMoney";
 import type { EditOp } from "../../workers/protocol";
-import { hasUpgrade, UPGRADE } from "../../game/upgrades";
+import { hasUpgrade, UPGRADE, upgradeUpkeep } from "../../game/upgrades";
 import { AverageSpeed, carsBought, carsText, type Limit, rowLabel, NO_LIMITS, PastDay, Schedule, useLinePeriods, vehicleOf } from "./schedule";
 import { LineTitle, useLineTitle } from "./LineTitle";
 import { TRACK_SPECS } from "../../game/trackKinds";
@@ -211,7 +213,10 @@ export function RoundTrip({ num, st, lev, stops, spots: { spots: busy, behindSpo
             <span class="grow">{tr("lineInspector.direction")}</span>
             <Segmented<boolean>
               options={[[true, <span data-tip={tr("lineInspector.oneWayTip")}>{tr("lineInspector.oneWay")}</span>], [false, tr("lineInspector.bothWays")]]}
-              value={st.oneWay}
+              value={pendingShown(`line:${num}`, "oneWay", st.oneWay)}
+              // T-3835: one-way track takes this loop round one way only
+              disabled={(v) => !v && !!st.oneWayByTrack}
+              tips={(v) => (!v && st.oneWayByTrack ? tr("lineInspector.oneWayTrack") : undefined)}
               onChange={(oneWay) => { if (oneWay !== st.oneWay) void edit({ op: "lineOneWay", line: num, oneWay }); }}
             />
           </li>
@@ -251,7 +256,14 @@ function transferLines(l: LineInput, i: number, drawn?: ReadonlySet<number>, noS
   const members = new Set(complexOf(l.stops[i]));
   const d = today.value;
   const riders = (o: LineInput) => o.stops.reduce((n, s, k) => n + (members.has(s) ? (d.get(o.id)?.stops[k] ?? 0) : 0), 0);
-  return (w?.save.lines ?? []).filter((o) => !drawn?.has(o.num) && (o.id === l.id ? !noSelf && selfTransfer(l, i) : o.stops.some((s) => members.has(s))))
+  if (!w) return [];
+  // T-4125: the lines stopping in the complex from the stations' index, in the save's order (as a scan of every line)
+  const at = lineIndicesAt(w), idx = new Set<number>();
+  for (const s of members) for (const k of at.get(s) ?? []) idx.add(k);
+  const self = w.save.lines.findIndex((o) => o.id === l.id);
+  if (self >= 0) idx.add(self);
+  return [...idx].sort((a, b) => a - b).map((k) => w.save.lines[k])
+    .filter((o) => !drawn?.has(o.num) && (o.id === l.id ? !noSelf && selfTransfer(l, i) : o.stops.some((s) => members.has(s))))
     .map((o) => ({ o, n: riders(o) })).sort((a, b) => b.n - a.n).map((x) => x.o);
 }
 
@@ -392,7 +404,7 @@ function LinePairs({ l, st }: { l: LineInput; st: LineStats }) {
     <>
       <ul class="rows">
         <li>
-          <Check checked={!!st.pairs} onChange={(on) => void edit({ op: "linePairs", line: l.num, on })}>{tr("lineInspector.pairs")}</Check>
+          <Check checked={!!pendingShown(`line:${l.num}`, "pairs", st.pairs)} onChange={(on) => void edit({ op: "linePairs", line: l.num, on })}>{tr("lineInspector.pairs")}</Check>
         </li>
       </ul>
       {notice && <ul class="alerts"><Alert>{notice}</Alert></ul>}
@@ -528,11 +540,17 @@ function PassingTracks({ l, version, vehicle }: { l: LineInput; version: number;
     }
   };
   return (
-    <button ref={btn} class="btn text improve" data-tip={tr("lineInspector.passingTip", { names })} onClick={() => void go()} onAnimationEnd={() => btn.current?.classList.remove("shake")}>
+    <button ref={btn} class="btn text improve" data-tip={withUpkeep(tr("lineInspector.passingTip", { names }), at.reduce((a, x) => a + x.price, 0))} onClick={() => void go()} onAnimationEnd={() => btn.current?.classList.remove("shake")}>
       {tr("lineInspector.passingButton")}
       {price > 1e-9 && <small class="improve-price">{money(price * 1e6)}</small>}
     </button>
   );
+}
+
+/** T-3922: a buy button's hover and the upkeep of what it buys, `priceM` US$M of upgrades, on a line under it. */
+function withUpkeep(tip: string, priceM: number): string {
+  const m = moneyState.value;
+  return m && priceM > 0 ? `${tip}\n${tr("common.upkeepDay", { amount: money(upgradeUpkeep(priceM, m)) })}` : tip;
 }
 
 /** T-2692: parking lots (the station upgrade `parkRide`) at the line's end stations, or at every
@@ -570,7 +588,7 @@ function ParkingButtons({ l, version }: { l: LineInput; version: number }) {
   const one = (list: StationInput[], btn: { current: HTMLButtonElement | null }, label: string, done: string) => {
     const price = priceOf(list);
     return (
-      <button ref={btn} class="btn text improve" disabled={!list.length} data-tip={list.length ? tr("lineInspector.parkingTip", { names: show(list) }) : done}
+      <button ref={btn} class="btn text improve" disabled={!list.length} data-tip={list.length ? withUpkeep(tr("lineInspector.parkingTip", { names: show(list) }), list.reduce((a, s) => a + (costs?.[nums.indexOf(s.num)] ?? 0), 0)) : done}
         onClick={() => void go(list, btn)} onAnimationEnd={() => btn.current?.classList.remove("shake")}>
         {label}
         {price > 1e-9 && <small class="improve-price">{money(price * 1e6)}</small>}
@@ -622,7 +640,7 @@ function TrainType({ l, st, lev }: { l: LineInput; st: LineStats; lev: number })
               [false, <span data-tip={tip(false)}>{tr("lineInspector.normal")}</span>],
               [true, <span data-tip={tip(true)}>{tr("lineInspector.highSpeed")}</span>],
             ]}
-            value={st.fast}
+            value={pendingShown(`line:${l.num}`, "fast", st.fast)}
             onChange={(fast) => { if (fast !== st.fast) void edit({ op: "lineFast", line: l.num, fast }); }}
           />
         </li>
@@ -640,16 +658,15 @@ function stretchTip(s: { reached: number; limit: number; why: number } | undefin
   // T-2927: on a tram line the track's cap is street tram track's 60 km/h or tram track's 80
   const track = !tram ? "track" : s.limit <= TRACK_SPECS.streetTram.vCapKmh + 0.5 ? "street" : "tram";
   // i18n-ignore: select option names; T-3405: 4 is a piece's own speed limit
-  const why = s.why === 4 ? tr("lineInspector.whyLimit", { speed: lim, vehicle }) : tr("lineInspector.why", { why: s.why === 0 ? "top" : s.why === 1 ? track : s.why === 2 ? "curve" : "crossover", speed: lim, vehicle });
+  // T-3027: 5 is a ramp
+  const why = s.why === 4 ? tr("lineInspector.whyLimit", { speed: lim, vehicle }) : s.why === 5 ? tr("lineInspector.whyRamp", { speed: lim, vehicle }) : tr("lineInspector.why", { why: s.why === 0 ? "top" : s.why === 1 ? track : s.why === 2 ? "curve" : "crossover", speed: lim, vehicle });
   return tr("lineInspector.reach", { speed: speed(s.reached), vehicle }) + "\n" + why + (s.reached < s.limit - 1 ? "\n" + tr("lineInspector.tooClose") : "");
 }
 
-/** The chart and schedule panel buttons beside the Schedule heading (T-3543: the copy and paste buttons are gone;
- * a default for new lines is set in the schedule panel). A bus or ferry line has the schedule panel's alone (T-3703). */
+/** The schedule panel button beside the Schedule heading (T-3543: a default for new lines is set in the schedule panel). */
 export function ScheduleButtons({ l, st }: { l: LineInput; st: LineStats }) {
   return (
     <span class="sched-copy">
-      <MareyButton st={st} />
       <ScheduleButton l={l} st={st} />
     </span>
   );
@@ -696,6 +713,9 @@ function RailLineInspector({ id }: { id: string }) {
   const [drag, setDrag] = useState<{ from: number; gap: number } | null>(null);
   const draggedRow = useRef(false);
   useEffect(() => setPendingAt(null), [l?.num, editingStops]);
+  // T-4259: the stations' names typed in boxes over the stops list, until Rename or Cancel; never while stops are edited
+  const [renaming, setRenaming] = useState(false);
+  useEffect(() => setRenaming(false), [l?.num, editingStops]);
   // T-3089: a row's station is lit on the map while the pointer is on it; a row that goes takes the light with it
   useEffect(() => () => setListHot(null), [l?.num, w?.version]);
   // T-3232: a stop click's guessed row goes with the world that holds it
@@ -781,6 +801,7 @@ function RailLineInspector({ id }: { id: string }) {
   const stopEdit = (op: EditOp) => sendStops(() => op);
   // T-2919: no question, since an undo brings the line back (track and stations stay)
   const remove = () => {
+    // T-4114: gone from the map at the click, back if refused (map/lineToolAhead.ts)
     void edit({ op: "removeLine", line: l.num }).then(a => {
       if (!a.ok) return;
       if (lineDraft.peek().line === l.num) live.tools?.exit();
@@ -913,6 +934,8 @@ function RailLineInspector({ id }: { id: string }) {
   // there, `bullets` those of them whose bullet shows here
   const stopRow = (i: number, drawn?: ReadonlySet<number>, bullets?: LineInput[], row?: TurnRow) => {
     const s = l.stops[i];
+    // T-4178: a turn partway is marked only where it limits the line, with the trains an hour it lets it run
+    const revTph = partwayReversals(st).includes(i) ? world.value?.turnLimits.get(l.id)?.get(Number(s)) : undefined;
     const xfer = complexOf(s).some((m) => linesAt(m).some((o) => o.id !== l.id)) || (!row && selfTransfer(l, i));
     const tall = !!drawn && transferLines(l, i, drawn).length > ROUND_MAX;
     // the stretches above and below the row, and the time from the stop on top
@@ -932,6 +955,7 @@ function RailLineInspector({ id }: { id: string }) {
       }
     }
     const dot = dotClick(i, row);
+    const only = st.stopOnly?.[s];
     return (
       <li class={(xfer ? "xfer" : "") + (tall ? " tall" : "") + (drag?.from === i ? " dragged" : "") + (!row && loopEnds && (i === 0 || i === nStops - 1) ? " pinned" : "") + (st.oneWayAt?.[s] !== undefined ? " oneway" : "") + dropClass(i)} data-r={drawn ? true : undefined}
         data-stop={i} data-station={s} onPointerDown={(e) => rowDown(e, i)} onMouseEnter={() => setListHot({ stations: complexOf(s) })} onMouseLeave={() => setListHot(null)}>
@@ -945,11 +969,12 @@ function RailLineInspector({ id }: { id: string }) {
             {name.get(s)}
           </span>
           {t !== undefined && <span class="t muted num" data-tip={stretchTip(st.stretches[above], st.tram)}>{duration(t)}</span>}
-          {partwayReversals(st).includes(i) && (
-            <span class="rev-stop" data-tip={tr("lineInspector.reverseTip", { time: duration(st.turnaroundS), vehicle: vehicleOf(st) })}>
+          {revTph !== undefined && (
+            <span class="rev-stop" data-tip={tr("lineInspector.reverseTip", { time: duration(st.turnaroundS), vehicle: vehicleOf(st), n: Math.floor(revTph * 10) / 10 })}>
               <Icon.uturn />
             </span>
           )}
+          {only && !editingStops && <span class="stop-only" data-tip={tr(ONLY_TIP[only])}><OnlyArrow kind={only} /></span>}
         </span>
         <StopTransfers l={l} i={i} drawn={drawn} extra={bullets} tall={tall} noSelf={!!row} />
         <StopToday line={l.id} i={row ? row.occ : i} />
@@ -957,6 +982,12 @@ function RailLineInspector({ id }: { id: string }) {
         {editingStops && !partly && row?.turn && (
           <button class="btn icon mini" data-tip={tr("lineInspector.openLoop")} aria-label={tr("lineInspector.openLoop")} onClick={() => void stopEdit({ op: "openLoop", line: l.num })}>
             <Icon.uturn />
+          </button>
+        )}
+        {editingStops && (
+          <button class={"btn icon mini stop-only" + (only ? " on" : "")} data-tip={tr(ONLY_NEXT[only ?? 0])} aria-label={tr(ONLY_NEXT[only ?? 0])}
+            onClick={() => void stopEdit({ op: "stopOnly", line: l.num, station: Number(s), kind: ((only ?? 0) + 1) % 3 as 0 | 1 | 2 })}>
+            <OnlyIcon kind={only ?? 0} />
           </button>
         )}
         {editingStops && !partly && (
@@ -1005,18 +1036,26 @@ function RailLineInspector({ id }: { id: string }) {
     <>
       <div class="h divided">
         {tr("lineInspector.stops")}
-        {l.stops.length >= 2 && (
+        {l.stops.length >= 2 && !renaming && (
           <button class={"btn icon mini related-toggle" + (related ? " on" : "")} data-tip={tr(related ? "lineInspector.hideRelated" : "lineInspector.showRelated")}
             aria-label={tr(related ? "lineInspector.hideRelated" : "lineInspector.showRelated")} aria-pressed={related} onClick={() => (relatedLines.value = !relatedLines.value)}>
             <Icon.related />
           </button>
         )}
+        {!editingStops && !renaming && l.stops.length > 0 && (
+          <button class="btn icon mini rename-toggle" data-tip={tr("lineInspector.renameStations") + "\n" + tr("lineInspector.renamePaste")} aria-label={tr("lineInspector.renameStations")} onClick={() => setRenaming(true)}>
+            <Icon.rename />
+          </button>
+        )}
         {editingStops && st.hand && (
           <button class="btn text mini sort-stops" data-tip={tr("lineInspector.sortStopsTip")} onClick={sortStops}>{tr("lineInspector.sortStops")}</button>
         )}
-        <span class="right muted small">{tr("cityDetails.boardingsToday")}</span>
+        {!renaming && <span class="right muted small">{tr("cityDetails.boardingsToday")}</span>}
       </div>
-      {related ? (
+      {renaming ? (
+        <RenameStops colour={shown} onClose={() => setRenaming(false)}
+          order={(turned ? turned.rows.map((row) => row.i) : flip ? l.stops.map((_, k) => nStops - 1 - k) : l.stops.map((_, i) => i)).map((i) => l.stops[i])} />
+      ) : related ? (
         <LineTrainsIf on={!turned && !editingStops} l={l} st={st}><div class={orderClass + (turned ? " turned-rel" : "")} onDblClick={onListDblClick}>
           <RelatedStops l={l} stopS={st.stopS[0]} colour={shown} loop={loopOnce && !turned} flip={flip} rows={turned?.rows}
             lRow={turned ? (k, drawn, marks) => stopRow(turned.rows[k].i, drawn, marks, turned.rows[k]) : stopRow}

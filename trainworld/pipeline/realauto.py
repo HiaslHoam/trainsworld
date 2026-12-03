@@ -5,6 +5,7 @@
     python pipeline/realauto.py report [id ...]           # the reports' table again
     python pipeline/realauto.py ship [id ...] [--force]   # realnet.py ship for the cities that passed and lose no route or station the shipped save serves, and the app's list
     python pipeline/realauto.py drop <id>                 # (a build step) the lines in auto_<id>_drop.json out of the network JSON
+    python pipeline/realauto.py keep <id> <save> [label]  # the city's keep list from a save's lines (label: where the save is from)
 
 The cities are `realauto.json` (a city pack id each, how they were picked in its "what"); with no ids a
 command takes them all. Any registry city with a pack can be built: `build <id>` takes ids not in the
@@ -39,9 +40,11 @@ track, terminals and pacing as for the hand-made ones (realcorridors.py, reallev
 `realsave` bin).
 
 `build` runs each city's steps as subprocesses, `--jobs` cities at once (default 2), each city's log
-in $REALNET_OUT/auto_<id>.log. Lines the track model cannot run (a terminal or junction with more
-tracks than a game node's 8 ends) go into auto_<id>_drop.json, `drop` takes them out of the network
-JSON after `net`, and the city is built once more. It writes $REALNET_OUT/auto_<id>.json: stations,
+in $REALNET_OUT/auto_<id>.log. A city with a keep list (`realauto_keep/<id>.json`, written by `keep`
+from a save: each line's name and stop names) is built from the lines it picks only (`kept`: each
+listed line picks the line of its name sharing the most stop names), so it keeps the size it had
+(T-3790: Moscow keeps v0.4.2's lines, not the extract's ~358). Lines the track model still cannot run go into auto_<id>_drop.json, `drop` takes them out of the network
+JSON after `net` (with the lines the keep list does not pick), and the city is built again, until every line runs (at most BUILD_PASSES builds). It writes $REALNET_OUT/auto_<id>.json: stations,
 lines, lines running, names in Latin letters, track km off the real-network graph, high-demand holds
 against the free run, the network's price, the save's size, and `pass`: the save was written, 2 or
 more lines, at least 90% of them running.
@@ -61,8 +64,20 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 MAPS = os.path.dirname(ROOT)
-NORI_PROC = os.path.join(MAPS, "noritetsu", "data", "proc")
+
+
+def shared_path(*parts):
+    """A path under the maps root; in a worktree (<maps>/.tw-trees/<name>), which has no untracked data, the main
+    tree's when the tree has none (noritetsu's extract and model, N02: all read only)."""
+    p = os.path.join(MAPS, *parts)
+    if not os.path.exists(p) and os.path.basename(os.path.dirname(MAPS)) == ".tw-trees":
+        return os.path.join(os.path.dirname(os.path.dirname(MAPS)), *parts)
+    return p
+
+
+NORI_PROC = shared_path("noritetsu", "data", "proc")
 LIST = os.path.join(HERE, "realauto.json")
+KEEP_DIR = os.path.join(HERE, "realauto_keep")
 OUT = os.path.abspath(os.environ.get("REALNET_OUT", os.path.join(ROOT, "data", "work", "realnet")))
 APP_LIST = os.path.join(ROOT, "app", "src", "game", "realNetworks.json")
 
@@ -74,6 +89,9 @@ MAX_SPACING_M = 15000.0
 MOSTLY = 0.5
 PASS_RUNNING = 0.9
 SUBURBAN_INTERVAL = "30"
+# T-3790: leaving lines out changes the track model, so other lines can stop running (Saint Petersburg: 19 left out,
+# then 9 more broken in the save); the city is built again until every line runs, at most this many times in all
+BUILD_PASSES = 4
 # T-3265: a light-rail route on main-line track (Berlin's and Hamburg's S-Bahn, Copenhagen's S-tog:
 # `railway=light_rail` with `usage` main or branch, or plain rail) with stops this far apart on
 # average and this many inside runs commuter trains at commuter speed; it keeps light rail's own
@@ -321,13 +339,27 @@ def cut(pack, rels, stops, ways, xy_of):
     for r, (lon, lat) in nodes.items():
         tg = stops[r][0] if r in stops else {}
         el.append({"type": "node", "id": r, "lon": lon, "lat": lat, "tags": {"name": pick_name(tg, cc)}})
+    # T-3935: lines OSM maps only as track, added where the city's entry says `tracks` (realtracks.py)
+    import realtracks
+    found, refused = realtracks.lines(cc, rels, stops, ways, xy_of, (w, s, e, n), in_pack, set(nodes))
+    if any(c["id"] == pack and c.get("tracks") for c in listed()):
+        t_el, t_shapes, t_nodes = realtracks.elements(found, cc)
+        el += t_el
+        shapes.update(t_shapes)
+        for r, ((lon, lat), nm) in t_nodes.items():
+            if r not in nodes:
+                el.append({"type": "node", "id": r, "lon": lon, "lat": lat, "tags": {"name": nm}})
+    track_lines = [{x: L[x] for x in ("line", "name", "route", "from", "to", "stops", "km", "covered", "source", "id")} | {"names": L["names"]} for L in found]
     kinds = Counter(rels[r][0].get("route") for r in keep)
     # realnet's osm adapter takes these as its `lines` (a regex on "name | name:en | ref | r<id>")
     lines = [[r"\| r(" + "|".join(str(r) for r in heavy) + r")$",
               {"train_m": realnet.OSM_TRAIN_M["commuter"], "kmh": realnet.OSM_KMH["commuter"]}]] if heavy else []
     return {"elements": el, "shapes": shapes, "lines": lines,
             "realauto": {"kept": len(keep), "kinds": dict(kinds), "heavy_light_rail": len(heavy), "reordered": len(reordered), "stops_added": sum(added.values()), "dropped": dict(why),
-                         "dropped_routes": {k: sorted(v) for k, v in gone.items()}}}
+                         "dropped_routes": {k: sorted(v) for k, v in gone.items()},
+                         "track_lines": track_lines, "track_added": len(track_lines) if any(c["id"] == pack and c.get("tracks") for c in listed()) else 0,
+                         "track_refused": Counter(x["why"] for x in refused), "track_refused_lines": refused,
+                         "track_partly_covered": [x for x in refused if x["why"] == "routes run on it" and x["covered"] < 0.9]}}
 
 
 ORDER_RATIO = 1.1
@@ -570,6 +602,40 @@ def cmd_extract(ids):
             print(f"{p}: {d['realauto']['kept']} route relations {d['realauto']['kinds']}, dropped {d['realauto']['dropped']} -> {path}", flush=True)
 
 
+def cmd_tracklines(ids):
+    """T-3935's dry run: the lines realtracks finds for each city, added or not (its `tracks`), printed and written
+    to $REALNET_OUT/tracklines.json. Writes nothing else."""
+    reg = registry()
+    by_cc = defaultdict(list)
+    for i in ids:
+        try:
+            by_cc[region_of(i, reg)].append(i)
+        except SystemExit as e:
+            print(e)
+    os.makedirs(OUT, exist_ok=True)
+    out = {}
+    for cc, ps in by_cc.items():
+        rels, stops, ways = load_region(cc)
+        lookup = {}
+
+        def xy_of(nid):
+            import numpy as np
+            if "c" not in lookup:
+                lookup["c"] = coords(cc)
+            a, x, y = lookup["c"]
+            j = int(np.searchsorted(a, nid))
+            return (float(x[j]), float(y[j])) if j < len(a) and a[j] == nid else None
+        for p in ps:
+            d = cut(p, rels, stops, ways, xy_of)["realauto"]
+            out[p] = {k: d[k] for k in ("track_lines", "track_added", "track_refused", "track_partly_covered", "track_refused_lines")}
+            print(f"{p}: {len(d['track_lines'])} lines from track ({d['track_added']} added), refused {dict(d['track_refused'])}", flush=True)
+            for L in d["track_lines"]:
+                print(f"   + {L['name']} [{L['route']}, {L['source']}] {L['names'][0]} - {L['names'][-1]}, {L['stops']} stops, {L['km']} km, covered {L['covered']}", flush=True)
+            for L in d["track_partly_covered"]:
+                print(f"   ? {L['line']} {L['from']} - {L['to']}, {L['stops']} stops, {L['km']} km, covered {L['covered']}", flush=True)
+            json.dump(out, open(os.path.join(OUT, "tracklines.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
 def py(*args):
     return [sys.executable, "-u", *args]
 
@@ -585,13 +651,65 @@ def dropped(city):
     return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
 
 
+def keep_path(city):
+    return os.path.join(KEEP_DIR, f"{city}.json")
+
+
+def cmd_keep(city, save, label=None):
+    """Write the city's keep list from a save: each of its lines' name and stop names in order."""
+    from readsave import read
+    d = read(save)
+    pats = [{"name": l["name"], "stops": [d["nodes"][s].get("name", "") for s in l["stops"]]} for l in d["lines"]]
+    os.makedirs(KEEP_DIR, exist_ok=True)
+    rows = ",\n".join(json.dumps(p, ensure_ascii=False) for p in pats)
+    body = f'{{"from": {json.dumps(label or save, ensure_ascii=False)},\n"lines": [\n{rows}\n]}}\n'
+    open(keep_path(city), "w", encoding="utf-8", newline="\n").write(body)
+    print(f"{city}: {len(pats)} lines, {len({p['name'] for p in pats})} routes -> {keep_path(city)}")
+
+
+def kept(city, net):
+    """The indices of the network JSON's lines the city's keep list picks, or None with no list. Each
+    listed line picks one line of its name, the one sharing the most stop names (share of both lists' names,
+    then the nearer stop count), one each where there are enough (most shared first)."""
+    p = keep_path(city)
+    if not os.path.exists(p):
+        return None
+    pats = json.load(open(p, encoding="utf-8"))["lines"]
+    by_name = defaultdict(list)
+    for j, l in enumerate(net["lines"]):
+        by_name[l["name"]].append((j, {net["stations"][i]["name"] for i in l["stops"]}, len(l["stops"])))
+    pairs = []
+    for k, pat in enumerate(pats):
+        S = set(pat["stops"])
+        for j, T, n in by_name.get(pat["name"], []):
+            share = len(S & T) / max(len(S | T), 1)
+            if share > 0:
+                pairs.append((-share, abs(n - len(pat["stops"])), k, j))
+    pairs.sort()
+    got, used = {}, set()
+    for _, _, k, j in pairs:
+        if k not in got and j not in used:
+            got[k] = j
+            used.add(j)
+    for _, _, k, j in pairs:  # more listed lines of a name than the network has: they share
+        got.setdefault(k, j)
+    missing = sorted({pats[k]["name"] for k in range(len(pats)) if k not in got})
+    if missing:
+        print(f"{city}: keep list lines with no line of their name and stops: {missing}")
+    return set(got.values())
+
+
 def cmd_drop(city):
-    """Take the dropped lines out of the city's network JSON (after `realnet.py net`), its demand
-    arrays made again as `net` makes them, stations no line stops at left out."""
+    """Take the dropped lines out of the city's network JSON (after `realnet.py net`), and with a keep
+    list every line it does not pick; its demand arrays made again as `net` makes them, stations no
+    line stops at left out."""
     drop = dropped(city)
     p = os.path.join(OUT, f"{city}_real.json")
     net = json.load(open(p, encoding="utf-8"))
-    keep = [l for l in net["lines"] if line_key(net, l) not in drop]
+    pick = kept(city, net)
+    keep = [l for j, l in enumerate(net["lines"]) if line_key(net, l) not in drop and (pick is None or j in pick)]
+    if pick is not None:
+        print(f"{city}: the keep list picks {len(pick)} of {len(net['lines'])} lines")
     print(f"{city}: {len(net['lines']) - len(keep)} of {len(net['lines'])} lines left out ({len(drop)} listed)")
     used = sorted({i for l in keep for i in l["stops"]})
     new = {i: k for k, i in enumerate(used)}
@@ -627,7 +745,8 @@ def not_running(city):
 
 def build_one(city, exe):
     """The city's steps; when some lines do not run (a terminal with more tracks than a game node
-    takes), they are left out (`drop`) and the city is built once more."""
+    takes), they are left out (`drop`) and the city is built again, until every line runs or
+    BUILD_PASSES builds."""
     log = os.path.join(OUT, f"auto_{city}.log")
     env = {**os.environ, "REALNET_OUT": OUT, "OMP_NUM_THREADS": "1", "PYTHONIOENCODING": "utf-8"}
     steps = [("net", py(os.path.join(HERE, "realnet.py"), "net", city)),
@@ -640,9 +759,9 @@ def build_one(city, exe):
     # a drop list from an earlier build would leave out lines this one could run
     if os.path.exists(os.path.join(OUT, f"auto_{city}_drop.json")):
         os.remove(os.path.join(OUT, f"auto_{city}_drop.json"))
-    for attempt in (0, 1):
+    for attempt in range(BUILD_PASSES):
         with open(log, "a" if attempt else "w", encoding="utf-8") as f:
-            for name, cmd in steps[attempt:]:  # the second time from the network JSON already made
+            for name, cmd in steps[min(attempt, 1):]:  # again from the network JSON already made
                 t0 = time.time()
                 f.write(f"== {name}: {' '.join(cmd)}\n")
                 f.flush()
@@ -652,7 +771,7 @@ def build_one(city, exe):
                     f.write(f"== {name} failed ({r.returncode})\n")
                     return report(city, times, failed=name)
         bad = not_running(city)
-        if not bad or attempt:
+        if not bad or attempt == BUILD_PASSES - 1:
             break
         drop = {**dropped(city), **bad}
         json.dump(drop, open(os.path.join(OUT, f"auto_{city}_drop.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
@@ -810,12 +929,17 @@ if __name__ == "__main__":
     ids = a[1:] or [c["id"] for c in listed()]
     if cmd == "extract":
         cmd_extract(ids)
+    elif cmd == "tracklines":
+        cmd_tracklines(ids)
     elif cmd == "build":
         cmd_build(ids, jobs)
     elif cmd == "report":
         table([report(i) for i in ids if os.path.exists(os.path.join(OUT, f"auto_{i}.log"))])
     elif cmd == "drop":
         cmd_drop(ids[0])
+    elif cmd == "keep":
+        sys.path.insert(0, HERE)
+        cmd_keep(a[1], a[2], a[3] if len(a) > 3 else None)
     elif cmd == "ship":
         cmd_ship(ids, force)
     else:

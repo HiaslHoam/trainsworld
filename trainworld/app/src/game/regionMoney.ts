@@ -10,19 +10,21 @@
 // region (its stations go with it), new trains by the line the edit started.
 
 import { computed } from "@preact/signals";
-import { demandByDay, type DemandView } from "./demand";
+import { mainDemandByDay, type DemandView, type LineDemand } from "./demand";
 import { stationZone } from "./listScope";
-import { baseTrips, lineGeo, liveMoney, moneyState, moneyTerms, moneyWorld, scalesOf, type MoneyTerms } from "./money";
+import { baseTrips, busUpkeepDay, lineGeo, liveMoney, moneyState, moneyTerms, moneyWorld, scalesOf, type LineGeo, type MoneyTerms } from "./money";
 import { placeAt, zonesLoaded } from "./zones";
 import { zoneCountry } from "./cities";
 import { runFactorOf } from "./income";
 import { groundDist, packToLngLat } from "./coords";
 import { lineFareMul } from "./fareCurve";
+import { boatOf } from "./boats";
 import { TRACK_SPECS, TRAM_STOP_UPKEEP } from "./trackKinds";
 import { lineFares } from "./fareInEffect";
 import { stopsById, world } from "./world";
-import type { WorldView } from "./types";
-import type { MoneyState } from "../workers/protocol";
+import type { LineInput, LineStats, StationInput, WorldView } from "./types";
+import { ascendingBy, checkPatches, freshly, perLineOf, sameBuilt, worldDiff, type PerLine } from "./worldDiff";
+import type { MoneyState, PaidFor } from "../workers/protocol";
 import { newDay, newHour, type DayLedger, type HourLedger } from "../workers/saveFile";
 
 /** [region, share] pairs adding up to 1 ("" outside every zone). */
@@ -45,61 +47,97 @@ export const lineShares = computed(() => {
   const out: LineShares = new Map();
   if (!w || !m) return out;
   const zl = zonesLoaded.value; // boundaries arriving re-place the stations
-  const dv = demandByDay.value[0]?.view ?? null;
+  const dv = mainDemandByDay.value[0]?.view ?? null;
   const was = sharesMemo;
   if (was && was.w === w && was.m === m && was.zl === zl && was.dv === dv) return was.out;
   sharesMemo = { w, m, zl, dv, out };
-  const byId = stopsById(w);
-  const baseOf = baseTrips(w, dv, m.fares, byId);
+  const baseOf = baseTrips(w, dv, m.fares, 0);
+  // T-4284: each line's parts kept from the world last read and its own figures, its split while its part of the base
+  // fares (moved by any line's edit) is the same
+  const kept = perLineOf(sharesLinesBy, 0);
+  kept.start(w, [m.fares, zl]);
   for (const l of w.save.lines) {
-    const st = w.lineStats[l.id], n = l.stops.length;
-    if (!st || st.status !== "running" || n < 2) continue;
-    const g = lineGeo(w, l, byId), z = g.zones;
-    const s0 = st.stopS[0] ?? [];
-    const km = new Map<string, number>();
-    for (let k = 0; k + 1 < n; k++) {
-      const d = Math.max(0, ((s0[k + 1] ?? 0) - (s0[k] ?? 0)) / 1000);
-      add(km, z[k], d / 2);
-      add(km, z[k + 1], d / 2);
-    }
-    const run = norm(km);
-    // run 0's segments run stop k to k + 1, run 1's the stops in reverse (LineDemand.loads)
     const dm = dv?.lines.get(l.id);
-    let fare = run, ride = run;
-    if (dm && st.stopS[1]?.length === n) {
-      const ends: [string, string, number][] = [];
-      for (let r = 0; r < 2; r++) {
-        const s = st.stopS[r], zz = r === 0 ? z : [...z].reverse();
-        for (let k = 0; k + 1 < n; k++) ends.push([zz[k], zz[k + 1], Math.abs(s[k + 1] - s[k]) / 1000]);
-      }
-      // T-1277: a stretch pays its starting stop's fare scale, the base its boarding stop's
-      const lf = lineFares(dm, m.fares); // T-2266: its riders pay the fares they were solved with
-      const { sc, from } = scalesOf(g, l, byId, lf);
-      const pkm = new Map<string, number>(), board = new Map<string, number>(), paid = new Map<string, number>();
-      let pkmAll = 0;
-      for (const per of dm.loads) {
-        if (per.length !== ends.length) continue;
-        ends.forEach(([a, b, d], k) => { const v = per[k] * d * from[k]; add(pkm, a, v / 2); add(pkm, b, v / 2); pkmAll += v; });
-      }
-      dm.boardings.forEach((v, k) => { add(board, z[k] ?? "", v); add(paid, z[k] ?? "", v * (sc[k] ?? 1)); });
-      const byBoarding = norm(board), byPaid = norm(paid);
-      if (byBoarding.length) ride = byBoarding;
-      // a bent curve's extra goes with the per-km part, as it is counted on the km ridden (T-1516)
-      const fx = dm.fareX?.reduce((a, b) => a + b, 0) ?? 0;
-      // T-1626, T-2195: a high-speed or ferry line's rate times its multiplier, T-3567 its own (its extra came so from demand)
-      const mul = lineFareMul({ id: l.id, fast: st.fast, ferry: !!st.bus?.ferry, bus: !!st.bus && !st.bus.ferry }, lf);
-      const base = lf.base * (baseOf.get(l.id) ?? 0), perKm = Math.max(0, mul * lf.perKm * pkmAll + fx);
-      if (base + perKm > 0) {
-        const mix = new Map<string, number>();
-        for (const [k, v] of byPaid) add(mix, k, v * base);
-        for (const [k, v] of norm(pkm)) add(mix, k, v * perKm);
-        fare = norm(mix);
-      }
-    }
-    out.set(l.num, { fare, ride, run });
+    let e = kept.kept(l.id, dm);
+    if (e === undefined) e = kept.put(l.id, sharesLine(w, l, dv, m), dm);
+    if (!e) continue;
+    const based = baseOf.get(l.id) ?? 0;
+    if (e.based !== based) { const got = { parts: e.parts, based, split: shareWith(e.parts, based) }; kept.put(l.id, got, dm); e = got; }
+    out.set(l.num, e.split);
   }
+  kept.end();
+  if (checkPatches()) freshly(() => {
+    const whole: LineShares = new Map(), base = baseTrips(w, dv, m.fares, 0), byId = stopsById(w);
+    for (const l of w.save.lines) { const st = w.lineStats[l.id]; if (st && st.status === "running" && l.stops.length >= 2) whole.set(l.num, shareWith(shareParts(l, st, lineGeo(w, l, byId), dv?.lines.get(l.id), m, byId), base.get(l.id) ?? 0)); }
+    if (!sameBuilt(out, whole)) console.error("T-4150 check: the region shares kept per line differ from a whole build");
+  });
   return out;
 });
+type Parts = { run: Shares; ride: Shares; byPaid: Shares | null; pkm: Shares; perKm: number; lfBase: number };
+/** T-4284: a running line's parts and its split at the base share it was made with, per demand view; null: not running */
+type SharesLine = { parts: Parts; based: number; split: { fare: Shares; ride: Shares; run: Shares } };
+const sharesLinesBy = new Map<unknown, PerLine<SharesLine | null>>();
+function sharesLine(w: WorldView, l: LineInput, dv: DemandView | null, m: MoneyTerms): SharesLine | null {
+  const st = w.lineStats[l.id], n = l.stops.length;
+  if (!st || st.status !== "running" || n < 2) return null;
+  const byId = stopsById(w), parts = shareParts(l, st, lineGeo(w, l, byId), dv?.lines.get(l.id), m, byId);
+  return { parts, based: NaN, split: shareWith(parts, NaN) };
+}
+
+/** A line's split from its parts and its part of the network's base fares. */
+function shareWith(p: Parts, based: number): { fare: Shares; ride: Shares; run: Shares } {
+  let fare = p.run;
+  if (p.byPaid) {
+    const base = p.lfBase * based;
+    if (base + p.perKm > 0) {
+      const mix = new Map<string, number>();
+      for (const [k, v] of p.byPaid) add(mix, k, v * base);
+      for (const [k, v] of p.pkm) add(mix, k, v * p.perKm);
+      fare = norm(mix);
+    }
+  }
+  return { fare, ride: p.ride, run: p.run };
+}
+
+/** One running line's split of its rides and its running cost, and what its split of its fares is made of. */
+function shareParts(l: LineInput, st: LineStats, g: LineGeo, dm: LineDemand | undefined, m: MoneyTerms, byId: Map<string, StationInput>): Parts {
+  const n = l.stops.length, z = g.zones;
+  const s0 = st.stopS[0] ?? [];
+  const km = new Map<string, number>();
+  for (let k = 0; k + 1 < n; k++) {
+    const d = Math.max(0, ((s0[k + 1] ?? 0) - (s0[k] ?? 0)) / 1000);
+    add(km, z[k], d / 2);
+    add(km, z[k + 1], d / 2);
+  }
+  const run = norm(km);
+  // run 0's segments run stop k to k + 1, run 1's the stops in reverse (LineDemand.loads)
+  let ride = run;
+  if (dm && st.stopS[1]?.length === n) {
+    const ends: [string, string, number][] = [];
+    for (let r = 0; r < 2; r++) {
+      const s = st.stopS[r], zz = r === 0 ? z : [...z].reverse();
+      for (let k = 0; k + 1 < n; k++) ends.push([zz[k], zz[k + 1], Math.abs(s[k + 1] - s[k]) / 1000]);
+    }
+    // T-1277: a stretch pays its starting stop's fare scale, the base its boarding stop's
+    const lf = lineFares(dm, m.fares); // T-2266: its riders pay the fares they were solved with
+    const { sc, from } = scalesOf(g, l, byId, lf);
+    const pkm = new Map<string, number>(), board = new Map<string, number>(), paid = new Map<string, number>();
+    let pkmAll = 0;
+    for (const per of dm.loads) {
+      if (per.length !== ends.length) continue;
+      ends.forEach(([a, b, d], k) => { const v = per[k] * d * from[k]; add(pkm, a, v / 2); add(pkm, b, v / 2); pkmAll += v; });
+    }
+    dm.boardings.forEach((v, k) => { add(board, z[k] ?? "", v); add(paid, z[k] ?? "", v * (sc[k] ?? 1)); });
+    const byBoarding = norm(board), byPaid = norm(paid);
+    if (byBoarding.length) ride = byBoarding;
+    // a bent curve's extra goes with the per-km part, as it is counted on the km ridden (T-1516)
+    const fx = dm.fareX?.reduce((a, b) => a + b, 0) ?? 0;
+    // T-1626, T-2195: a high-speed or ferry line's rate times its multiplier, T-3567 its own (its extra came so from demand)
+    const mul = lineFareMul({ id: l.id, fast: st.fast, ferry: !!st.bus?.ferry, boat: boatOf(st.bus), bus: !!st.bus && !st.bus.ferry, brt: !!st.bus?.brt }, lf);
+    return { run, ride, byPaid, pkm: norm(pkm), perKm: Math.max(0, mul * lf.perKm * pkmAll + fx), lfBase: lf.base };
+  }
+  return { run, ride, byPaid: null, pkm: [], perKm: 0, lfBase: 0 };
+}
 
 /** T-2669: a running line's running cost over the world price list, by where its km are (its `run`
  * shares, `runFactorOf`); the clock worker charges it the same. 1 before the line is placed. */
@@ -110,7 +148,7 @@ export function edgeUpkeep(e: { built: boolean; crossover?: boolean; tracks: num
   if (!e.built || e.crossover) return 0;
   // T-1931: the dearest structure the edge touches, as the track model counts it
   const rate = e.levelMin <= -2 ? m.upkeepBoredKm : e.levelMin === -1 ? m.upkeepCutKm : e.levelMax > 0 ? m.upkeepViaductKm : m.upkeepTrackKm;
-  return (e.lengthM / 1000) * rate * (e.tracks === 1 ? m.upkeepSingle : 1) * (e.hsr ? m.upkeepHsr : e.kind ? TRACK_SPECS[e.kind === 2 ? "streetTram" : "tram"].upkeep : 1) * m.economy;
+  return (e.lengthM / 1000) * rate * (e.tracks === 1 ? m.upkeepSingle : 1) * (e.hsr ? m.upkeepHsr : e.kind ? TRACK_SPECS[e.kind === 4 ? "busway" : e.kind === 2 ? "streetTram" : "tram"].upkeep : 1) * m.economy;
 }
 /** T-1502: a bus route's road km by region, each piece of the route's own points (about 200 m of it) to the region
  * at its middle, the drawn ground distances scaled to the road length; a route with no points keeps T-1464's
@@ -149,9 +187,14 @@ function busKmByRegion(w: WorldView, line: string): Map<string, number> {
 }
 /** T-867: a constructed station's upkeep a game day, US$; T-2619: dearer below ground, as the
  * track model counts it (`cost::station_upkeep`). */
-/** a station's upkeep a day: a tram stop's is its own figure (T-2926) */
-export const stationUpkeepOf = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "economy">, s: { level: number; tram?: boolean; onePlatform?: boolean }) =>
-  s.tram ? TRAM_STOP_UPKEEP * m.economy : stationUpkeep(m, s.level) * (s.onePlatform ? m.upkeepOnePlatform : 1);
+/** a station's upkeep a day: a tram stop's is its own figure (T-2926), and a BRT station's the same (T-3378, sim
+ * `UPKEEP_BRT_STATION`), without what is bought on it */
+export const stationUpkeepOf = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "economy">, s: { level: number; tram?: boolean; brt?: boolean; onePlatform?: boolean }) =>
+  s.tram || s.brt ? TRAM_STOP_UPKEEP * m.economy : stationUpkeep(m, s.level) * (s.onePlatform ? m.upkeepOnePlatform : 1);
+/** T-3922: a station's or port's whole upkeep a day, US$, what is bought on it included (as the track model's
+ * `upkeep_shares` counts it) */
+export const nodeUpkeepOf = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "upkeepOnePlatform" | "upkeepPort" | "economy">, s: { level: number; tram?: boolean; brt?: boolean; onePlatform?: boolean; port?: unknown; upgradeUpkeep?: number }) =>
+  (s.port ? (m.upkeepPort ?? 0) * m.economy : stationUpkeepOf(m, s)) + (s.upgradeUpkeep ?? 0);
 export const stationUpkeep = (m: Pick<MoneyState, "upkeepStation" | "upkeepStationUnder" | "economy">, level: number) =>
   (level < 0 ? m.upkeepStationUnder : m.upkeepStation) * m.economy;
 
@@ -181,10 +224,12 @@ export const upkeepShares = computed<Shares>(() => {
     const a = u > 0 && w.nodes.get(e.a), b = u > 0 && w.nodes.get(e.b);
     if (a && b) add(out, midZone(e.id, (a.lng + b.lng) / 2, (a.lat + b.lat) / 2, zl), u);
   }
-  for (const s of w.save.stations) if (s.built) add(out, stationZone(s) ?? "", s.port ? (m.upkeepPort ?? 0) * m.economy : stationUpkeepOf(m, s));
+  for (const s of w.save.stations) if (s.built) add(out, stationZone(s) ?? "", nodeUpkeepOf(m, s));
   for (const l of w.save.lines) {
     if (!w.lineStats[l.id]?.bus?.built || w.lineStats[l.id]?.bus?.ferry) continue; // T-2194: a ferry route has no upkeep
-    for (const [z, km] of busKmByRegion(w, l.id)) add(out, z, km * (m.upkeepBusKm ?? 0) * m.economy);
+    // T-3907: a BRT route's upkeep spread over its road as an average a km
+    const b = w.lineStats[l.id]!.bus!, perKm = b.roadM > 0 ? busUpkeepDay(m, b) / (b.roadM / 1000) : 0;
+    for (const [z, km] of busKmByRegion(w, l.id)) add(out, z, km * perKm * m.economy);
   }
   const next = norm(out);
   if (!sameShares(next, lastUpkeep)) lastUpkeep = next;
@@ -193,21 +238,40 @@ export const upkeepShares = computed<Shares>(() => {
 
 /** How the last paid edit's charge divides: construction by the cost of the track it built in each
  * region (a station alone by its own region), new trains by `line`'s route km, else as construction. */
-export function chargeShares(before: WorldView | null, after: WorldView, line?: number): { build: Shares; trains: Shares } {
-  const was = new Map(before?.edges.map((e) => [e.id, e.built]) ?? []);
+export function chargeShares(before: WorldView | null, after: WorldView, line?: number, paid?: PaidFor): { build: Shares; trains: Shares } {
+  const out = chargeSharesOf(before, after, line, paid, false);
+  if (checkPatches() && before && !sameBuilt(out, chargeSharesOf(before, after, line, paid, true))) console.error("T-4284 check: an edit's charge shares from what it changed differ from a whole pass");
+  return out;
+}
+/** `chargeShares`; T-4284: the edges and stations built anew read off the worlds' diff (in id order, as a pass meets
+ * them), the pass over every one only when `whole` or their lists are not in id order */
+function chargeSharesOf(before: WorldView | null, after: WorldView, line: number | undefined, paid: PaidFor | undefined, whole: boolean): { build: Shares; trains: Shares } {
+  line ??= paid?.line;
+  const d = !whole && before ? worldDiff(before, after) : null;
   const cost = new Map<string, number>();
-  for (const e of after.edges) {
-    if (!e.built || was.get(e.id)) continue;
+  const builtEdge = (e: WorldView["edges"][number]) => {
     const a = after.nodes.get(e.a), b = after.nodes.get(e.b);
-    if (!a || !b) continue;
-    add(cost, placeAt((a.lng + b.lng) / 2, (a.lat + b.lat) / 2) ?? "", e.cost);
+    if (a && b) add(cost, placeAt((a.lng + b.lng) / 2, (a.lat + b.lat) / 2) ?? "", e.cost);
+  };
+  if (d && ascendingBy(after.edges, (e) => e.id)) {
+    for (const id of [...d.edges.keys()].sort((a, b) => a - b)) { const [x, e] = d.edges.get(id)!; if (e?.built && !x?.built) builtEdge(e); }
+  } else {
+    const was = new Map(before?.edges.map((e) => [e.id, e.built]) ?? []);
+    for (const e of after.edges) if (e.built && !was.get(e.id)) builtEdge(e);
   }
-  const perKm = (moneyState.peek()?.busRouteKm ?? 0) * 1e6;
+  const ms = moneyState.peek(), perKm = (ms?.busRouteKm ?? 0) * 1e6, brtKm = (ms?.brtRouteKm ?? 0) * 1e6;
   for (const l of after.save.lines) {
-    if (!after.lineStats[l.id]?.bus?.built || before?.lineStats[l.id]?.bus?.built || after.lineStats[l.id]?.bus?.ferry) continue;
-    for (const [z, km] of busKmByRegion(after, l.id)) add(cost, z, km * perKm);
+    const now = after.lineStats[l.id]?.bus, was = before?.lineStats[l.id]?.bus;
+    if (!now?.built || now.ferry) continue;
+    // T-3907: a constructed line switched to BRT pays its lanes in town, spread over its road; T-3378: those no
+    // other BRT line has
+    const town = now.roadM > 0 ? Math.min(1, now.newM / now.roadM) : 0;
+    const price = (was?.built ? 0 : perKm) + (now.brt && !(was?.built && was.brt) ? brtKm * town : 0);
+    if (price > 0) for (const [z, km] of busKmByRegion(after, l.id)) add(cost, z, km * price);
   }
-  if (!cost.size) {
+  if (!cost.size && d && ascendingBy(after.save.stations, (s) => s.num)) {
+    for (const id of [...d.stations.keys()].sort((a, b) => Number(a) - Number(b))) { const [x, s] = d.stations.get(id)!; if (s?.built && !x?.built) add(cost, stationZone(s) ?? "", 1); }
+  } else if (!cost.size) {
     const built = new Set(before?.save.stations.filter((s) => s.built).map((s) => s.id) ?? []);
     for (const s of after.save.stations) if (s.built && !built.has(s.id)) add(cost, stationZone(s) ?? "", 1);
   }
@@ -220,6 +284,19 @@ export function chargeShares(before: WorldView | null, after: WorldView, line?: 
       let x = 0, y = 0;
       for (let i = 0; i < n; i++) x += b.corners[2 * i] / n, y += b.corners[2 * i + 1] / n;
       add(cost, placeAt(...packToLngLat(x, y)) ?? "", 1);
+    }
+  }
+  // T-3844: an upgrade or a changed piece builds nothing new: the edit's answer names the stations and pieces
+  if (!cost.size && paid) {
+    const num = new Map(after.save.stations.map((s) => [s.num, s]));
+    for (const n of paid.nodes ?? []) {
+      const s = num.get(n), p = after.nodes.get(n);
+      const z = s ? stationZone(s) : p ? placeAt(p.lng, p.lat) : undefined;
+      if (z !== undefined) add(cost, z ?? "", 1);
+    }
+    for (const id of paid.edges ?? []) {
+      const e = after.edges.find((x) => x.id === id), a = e && after.nodes.get(e.a), b = e && after.nodes.get(e.b);
+      if (a && b) add(cost, placeAt((a.lng + b.lng) / 2, (a.lat + b.lat) / 2) ?? "", 1);
     }
   }
   const build = norm(cost);

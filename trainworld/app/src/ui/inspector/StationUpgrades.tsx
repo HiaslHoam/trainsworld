@@ -14,9 +14,18 @@ import { t } from "../../i18n";
 import { live } from "../../map/live";
 import { cancelLink, linking, linksAmong, startLink } from "../../game/links";
 import type { StationInput } from "../../game/types";
-import { hasUpgrade, PASSAGE_BASE, PASSAGE_PER_KM, UPGRADE, UPGRADE_BITS, UPGRADE_TEXT, type UpgradeText } from "../../game/upgrades";
+import { hasUpgrade, PASSAGE_BASE, PASSAGE_PER_KM, UPGRADE, UPGRADE_BITS, UPGRADE_TEXT, upgradeUpkeep, type UpgradeText } from "../../game/upgrades";
+import { moneyState } from "../../game/money";
 import { edit, say, stationsById, world } from "../../game/world";
 import { useClockQuery } from "../useClockQuery";
+import { ahead } from "../../game/pending";
+import { shownStation } from "../../map/stationAhead";
+
+/** T-3922: the hover's price line and, once the money has come, its upkeep line under it. */
+function priceLines(price: number): string {
+  const m = moneyState.value, costs = t("stationUpgrades.costs", { price: money(price * 1e6) });
+  return m ? `${costs}\n${t("common.upkeepDay", { amount: money(upgradeUpkeep(price, m)) })}` : costs;
+}
 
 const ICONS: Record<number, () => preact.JSX.Element> = {
   // two sidings running on past a platform's end
@@ -56,13 +65,14 @@ export function StationUpgrades({ s, members }: { s: StationInput; members?: str
   return (
     <div class="upgrades" role="group" aria-label={t("stationUpgrades.group")}>
       {/* T-3332: a one-track station has no terminal and no passing tracks */}
-      {/* T-3574: a tram stop takes the terminal and passing tracks as a rail station does; park and ride is rail's */}
-      {UPGRADE_TEXT.filter((u) => ((!s.tram && !s.port) || u.bit === UPGRADE.waitingRoom || (s.tram && !s.port && (u.bit === UPGRADE.terminal || u.bit === UPGRADE.passing))) && (u.bit !== UPGRADE.passing || double || hasUpgrade(s.upgrades, u.bit))
+      {/* T-3574: a tram stop takes the terminal and passing tracks as a rail station does; T-4247: and park and ride */}
+      {/* T-4012: a BRT station has its waiting room built in, shown bought; a park and ride from an older save shows so it can be removed */}
+      {UPGRADE_TEXT.filter((u) => (s.brt ? u.bit === UPGRADE.waitingRoom || (u.bit === UPGRADE.parkRide && hasUpgrade(s.upgrades, u.bit)) : (!s.tram && !s.port) || u.bit === UPGRADE.waitingRoom || (s.tram && !s.port && (u.bit === UPGRADE.terminal || u.bit === UPGRADE.passing || u.bit === UPGRADE.parkRide))) && (u.bit !== UPGRADE.passing || double || hasUpgrade(s.upgrades, u.bit))
         && !(s.one && (u.bit === UPGRADE.terminal || u.bit === UPGRADE.passing) && !hasUpgrade(s.upgrades, u.bit))).map((u) => (
         <UpgradeButton s={s} u={u} price={prices?.[UPGRADE_BITS.indexOf(u.bit)] ?? 0} housed={housed} />
       ))}
       {!s.port && <PassageButton s={s} />}
-      {!s.tram && !s.port && <BuildingButton s={s} />}
+      {!s.tram && !s.port && !s.brt && <BuildingButton s={s} />}
     </div>
   );
 }
@@ -75,8 +85,16 @@ function UpgradeButton({ s, u, price, housed = false }: { s: StationInput; u: Up
     ? t(s.built ? "stationUpgrades.actBuilt" : "stationUpgrades.actPlanned")
     : t(s.built ? "stationUpgrades.actBuild" : "stationUpgrades.actAdd");
   const Ic = ICONS[u.bit];
+  if (s.brt && u.bit === UPGRADE.waitingRoom) return (
+    <button class={"btn icon upgrade" + " on"} aria-label={u.name} aria-pressed disabled data-tip={`${u.name}
+${u.does(s.tram, !!s.port)}
+${t("stationUpgrades.brtBuiltIn")}`}>
+      <Ic />
+    </button>
+  );
   const toggle = async () => {
-    const a = await edit({ op: "stationUpgrade", nodes: [s.num], bit: u.bit, on: !on });
+    // T-4146: the button and the cash at the click, from the price shown
+    const a = await ahead({ cost: !on && s.built ? price : 0 }).send(() => edit({ op: "stationUpgrade", nodes: [s.num], bit: u.bit, on: !on }));
     if (!a.ok) return;
     if (!on) say(a.charge > 0 ? t("stationUpgrades.built", { name: u.name, station: s.name, price: money(a.charge * 1e6) }) : t("stationUpgrades.added", { name: u.name }));
     else if (s.built) say(t("stationUpgrades.removed", { name: u.name, station: s.name }));
@@ -88,7 +106,7 @@ function UpgradeButton({ s, u, price, housed = false }: { s: StationInput; u: Up
   );
   return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed={on}
-      data-tip={`${u.name}\n${u.does(s.tram, !!s.port)}\n${t("stationUpgrades.costs", { price: money(price * 1e6) })}\n${act}`}
+      data-tip={`${u.name}\n${u.does(s.tram, !!s.port)}\n${priceLines(price)}\n${act}`}
       onClick={() => void toggle()}>
       <Ic />
     </button>
@@ -100,7 +118,7 @@ function UpgradeButton({ s, u, price, housed = false }: { s: StationInput; u: Up
 export function TerminalButton({ s }: { s: StationInput }) {
   const u = UPGRADE_TEXT.find((x) => x.bit === UPGRADE.terminal)!;
   const prices = useClockQuery({ what: "upgradeCost", node: s.num }, [s.num, s.level, s.built], (d) => Array.from(d));
-  if (s.port || (s.one && !hasUpgrade(s.upgrades, UPGRADE.terminal))) return null;
+  if (s.port || s.brt || (s.one && !hasUpgrade(s.upgrades, UPGRADE.terminal))) return null;
   return <UpgradeButton s={s} u={u} price={prices?.[UPGRADE_BITS.indexOf(u.bit)] ?? 0} />;
 }
 
@@ -112,7 +130,7 @@ function BuildingButton({ s }: { s: StationInput }) {
   const d = buildingDraft.value;
   const drawing = tool.value === "building" && !!d && (b ? d.id === b.id : d.id === null);
   const state = drawing || b ? " on" : "";
-  const tip = t("stationUpgrades.buildingTip", { price: perArea(BUILDING_PER_M2 * 1e6), act: drawing ? "stop" : b ? "built" : "new" });
+  const tip = t("stationUpgrades.buildingTip", { price: perArea(BUILDING_PER_M2 * 1e6), upkeep: perArea(upgradeUpkeep(BUILDING_PER_M2, moneyState.value), true), act: drawing ? "stop" : b ? "built" : "new" });
   const click = () => {
     if (drawing) return live.tools?.exit();
     const w = world.peek();
@@ -135,7 +153,8 @@ function BuildingButton({ s }: { s: StationInput }) {
 function ComplexUpgrade({ u, members, price }: { u: UpgradeText; members: string[]; price: number }) {
   const w = world.value;
   const byId = w ? stationsById(w) : new Map<string, StationInput>();
-  const st = members.map((id) => byId.get(id)).filter((x): x is StationInput => !!x);
+  // T-4012: a BRT station's waiting room is built in, so it is no part of the count
+  const st = members.map((id) => byId.get(id)).filter((x): x is StationInput => !!x && !(x.brt && u.bit === UPGRADE.waitingRoom)).map(shownStation);
   const have = st.filter((x) => hasUpgrade(x.upgrades, u.bit)), missing = st.filter((x) => !hasUpgrade(x.upgrades, u.bit));
   const all = missing.length === 0, built = st.some((x) => x.built), name = st[0]?.name ?? "", allTram = st.length > 0 && st.every((x) => x.tram);
   const state = !all ? "" : have.some((x) => x.built) ? " on" : " planned";
@@ -150,14 +169,15 @@ function ComplexUpgrade({ u, members, price }: { u: UpgradeText; members: string
     ? built ? t("stationUpgrades.allBuilt", { count: st.length }) : t("stationUpgrades.actPlanned")
     : t("stationUpgrades.someAct", { some: have.length > 0, have: have.length, count: st.length, missing: missing.length, blueprint: !built });
   const click = async () => {
-    const a = await edit({ op: "stationUpgrade", nodes: (all ? st : missing).map((x) => x.num), bit: u.bit, on: !all });
+    const to = all ? st : missing;
+    const a = await ahead({ cost: all ? 0 : to.filter((x) => x.built).length * price }).send(() => edit({ op: "stationUpgrade", nodes: to.map((x) => x.num), bit: u.bit, on: !all }));
     if (!a.ok) return;
     if (!all) say(a.charge > 0 ? t("stationUpgrades.built", { name: u.name, station: name, price: money(a.charge * 1e6) }) : t("stationUpgrades.added", { name: u.name }));
     else if (built) say(t("stationUpgrades.removed", { name: u.name, station: name }));
   };
   return (
     <button class={"btn icon upgrade" + state} aria-label={u.name} aria-pressed={all}
-      data-tip={`${u.name}\n${u.doesAll!(allTram)}\n${t("stationUpgrades.costs", { price: money(cost * 1e6) })}\n${act}`} onClick={() => void click()}>
+      data-tip={`${u.name}\n${u.doesAll!(allTram)}\n${priceLines(cost)}\n${act}`} onClick={() => void click()}>
       <Ic />
     </button>
   );
@@ -170,7 +190,13 @@ function PassageButton({ s }: { s: StationInput }) {
   const pairs = linksAmong([s.id]);
   const built = pairs.some(([a, b]) => byId.get(a)?.built && byId.get(b)?.built);
   const state = picking ? " on" : built ? " on" : pairs.length ? " planned" : "";
-  const tip = t("stationUpgrades.passageTip", { distance: roughDistance(LINK_MAX_M), range: millionsRange(PASSAGE_BASE, Math.round(PASSAGE_BASE + PASSAGE_PER_KM * LINK_MAX_M / 1000)), picking });
+  const most = Math.round(PASSAGE_BASE + PASSAGE_PER_KM * LINK_MAX_M / 1000), m = moneyState.value;
+  // T-3922: a range as `millionsRange` writes one
+  const upkeep = `${money(upgradeUpkeep(PASSAGE_BASE, m))}-${money(upgradeUpkeep(most, m))}`; // i18n-ignore
+  const lines = t("stationUpgrades.passageTip", { distance: roughDistance(LINK_MAX_M), range: millionsRange(PASSAGE_BASE, most), upkeep, picking }).split("\n");
+  // T-4079: at a BRT station a transfer with no passage takes a minute more (sim demand `CONNECTION_MIN`), said after what it does
+  if (s.brt) lines.splice(2, 0, t("stationUpgrades.passageSaves"));
+  const tip = lines.join("\n");
   return (
     <button class={"btn icon upgrade" + state} aria-label={t("stationUpgrades.passage")} aria-pressed={picking} data-tip={tip}
       onClick={() => (picking ? cancelLink() : startLink(s.id))}>

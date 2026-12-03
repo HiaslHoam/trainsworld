@@ -1,7 +1,7 @@
 import { activeCity, cityById, viewedZone } from "../game/cities";
 import { cityDemandViews } from "../game/demand";
 import { zoomedOut } from "../map/intercityView";
-import { loadProgress } from "../game/loading";
+import { loadProgress, tripsOff } from "../game/loading";
 import { asFilter, FILTER_PURPOSES, purposeColour } from "../game/purposes";
 import { useState } from "preact/hooks";
 import { display, purposeFilter, setDisplay, type MapRow } from "../game/ui";
@@ -28,14 +28,16 @@ import { tPlace } from "../i18n/places";
 export function MapTopLeft() {
   // T-2161: the map's rows say nothing about the network diagram; its own take their place
   if (diagramShown.value) return <DiagramTopLeft />;
+  // T-3851: with trips off the demand rows would show nothing, so they go
+  const trips = !tripsOff.value;
   return <div class="map-top-left">
     <div class="map-top-row">
-      <DemandSelector />
+      {trips && <DemandSelector />}
       <StatusTag />
       <BusyTag />
     </div>
     <TrackDisplay />
-    <StationRidership />
+    {trips && <StationRidership />}
     <div class="map-find">
       <Search />
       <NorthButton />
@@ -71,6 +73,12 @@ const showEnd = (value: "none" | "home" | "work" | "both") => {
 };
 
 const CYCLE = ["none", "home", "work", "both"] as const;
+
+/** T-4330: the bubbles back as they were last shown, when they are off (the Select tool's Demand bubbles mode). */
+export function showBubbles() {
+  const d = display.peek();
+  if (!d.commuters && demandReady()) showEnd(d.commuterEnd);
+}
 
 /** T-2338: the D key, None to Homes to Destinations to Total and round again. */
 export function cycleDemandEnd() {

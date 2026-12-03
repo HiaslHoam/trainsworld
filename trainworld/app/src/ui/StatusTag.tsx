@@ -3,15 +3,15 @@
 // Its hover says more. T-2693: a thin bar in every case (see `share` below); no ring since T-2728.
 
 import { computed, effect, signal } from "@preact/signals";
-import { demandBehindFrom, demandHeld, demandScope, demandStep, demandSolving, demandWork, editHeld, workShare, demandUpdating, demandView, focusZones, intercityDemand, refiningZone, viewRecomputing } from "../game/demand";
+import { demandBehindFrom, demandHeld, demandScope, demandStep, demandSolving, demandWork, editHeld, solveRestarted, workShare, demandUpdating, demandView, focusZones, intercityDemand, refiningZone, viewRecomputing } from "../game/demand";
 import { linesPending } from "../game/lineFigures";
 import { count } from "../game/format";
 import { clock, DEMAND_CAP } from "../game/clock";
 import { activeCity, cityById, viewedZone, type CityId } from "../game/cities";
-import { nextLeft, STAGE_TEXT } from "../game/loadBar";
-import { editLeft, editPrior } from "../game/editLeft";
+import { barPlace, nextLeft, STAGE_TEXT, type BarPlace } from "../game/loadBar";
+import { editLeftOf, editPrior } from "../game/editLeft";
 import { loadFailText } from "../game/loadText";
-import { cityNames,demandIdle, demandStopped, loadFailure, loadLines, loadProgress, memoryResolve, oldestDownload, solveLeft, zoneFailures, zoneLoads, zoneSteps } from "../game/loading";
+import { cityNames,demandIdle, demandStopped, loadFailure, loadLines, loadProgress, memoryResolve, oldestDownload, solveLeft, tripsOff, zoneFailures, zoneLoads, zoneSteps } from "../game/loading";
 import { selection } from "../game/ui";
 import { tripView } from "../game/trip";
 import { LoadBar, loadingCardShown } from "./LoadingScreen";
@@ -50,7 +50,7 @@ const clickWait = computed<CityId | null>(() => {
     const v = tripView.value;
     return v?.trip || v?.market || v?.failed ? null : activeCity.value;
   }
-  if (sel?.kind === "city" && !demandIdle.value && (zoneLoads.value.has(sel.city) || !intercityDemand.value)) return sel.city;
+  if (sel?.kind === "city" && !demandIdle.value && !tripsOff.value && (zoneLoads.value.has(sel.city) || !intercityDemand.value)) return sel.city;
   return null;
 });
 
@@ -84,19 +84,75 @@ const editShown: Record<"all" | "view", { leftMs: number; at: number } | null> =
 effect(() => { if (!demandWork.value && !editHeld.peek()) editShown.all = editShown.view = null; });
 /** (`view`: to the zone in view's figures, for the tag saying they are being recomputed) */
 function afterChangeLeft(part: "all" | "view" = "all"): string {
+  const ms = shownLeft(part);
+  if (ms === null) return t("statusTag.leftUnknown");
+  return ms < 60_000 ? t("statusTag.leftUnderMinute") : t("statusTag.leftMinutes", { n: Math.round(ms / 60_000) });
+}
+/** the time left as the hover shows it, ms (`afterChangeLeft`), or null while it can't be told */
+function shownLeft(part: "all" | "view" = "all"): number | null {
+  return leftNow(part)?.ms ?? null;
+}
+/** that, and whether the workers' units bound it (T-4264: `editLeftOf`; a held edit's part is a guess) */
+function leftNow(part: "all" | "view" = "all"): { ms: number; bounded: boolean } | null {
   const now = performance.now();
   const w = demandWork.value;
+  const units = w ? editLeftOf(w, now, editPrior, part) : null;
   // (a load's solve, or one after memory was freed, has the load's estimate)
-  let est = w ? editLeft(w, now, editPrior, part) : part === "all" && solveLeft.value ? Math.max(0, solveLeft.value.leftMs - (now - solveLeft.value.at)) : null;
+  let est = w ? units?.ms ?? null : part === "all" && solveLeft.value ? Math.max(0, solveLeft.value.leftMs - (now - solveLeft.value.at)) : null;
+  let bounded = w ? !!units?.bounded : part === "all" && !!solveLeft.value?.bounded;
   // a newer edit waits for this solve to end, then is solved as long again, roughly
   const held = editHeld.value;
-  if (w && est !== null && held) est += now - held.sentAt + est;
+  if (w && est !== null && held) { est += now - held.sentAt + est; bounded = false; }
   const was = editShown[part];
   if (est !== null) editShown[part] = { leftMs: nextLeft(was ? was.leftMs : null, est, was ? now - was.at : 0), at: now };
   const s = editShown[part];
-  if (!s) return t("statusTag.leftUnknown");
-  const ms = Math.max(0, s.leftMs - (now - s.at));
-  return ms < 60_000 ? t("statusTag.leftUnderMinute") : t("statusTag.leftMinutes", { n: Math.round(ms / 60_000) });
+  return s ? { ms: Math.max(0, s.leftMs - (now - s.at)), bounded: est !== null && bounded } : null;
+}
+
+/** T-4264: the tag's bar's place (`barPlace`) in the wait on show, where it is a guess. Another kind of wait, or the tag
+ * gone over a second, starts it from empty (a held edit's solve follows the one before it within that). */
+let tagPlace: BarPlace = { best: 0 };
+/** T-4277: the place of a bar on the running solve's share, one through the whole wait whatever the tag says meanwhile
+ * (calculating, data or bubbles waiting, a click), so a pan between them never takes the bar back */
+let solvePlace: BarPlace = { best: 0 };
+let placeKind: string | null = null, goneAt = 0;
+function placeFor(kind: string): BarPlace {
+  if (kind !== placeKind || (goneAt && performance.now() - goneAt > 1000)) tagPlace = { best: 0 };
+  placeKind = kind;
+  goneAt = 0;
+  return tagPlace;
+}
+const tagGone = () => { goneAt ||= performance.now(); };
+/** T-3868: since when trips have been calculated without a break (one edit's solve after another, a held edit
+ * included). Units done measured the bar before: their times differ by ten times within a solve (a whole solve's
+ * last 42 of 60 units took 5 s of 210), and each edit started it at 0. */
+let solvingSince: number | null = null;
+let solveEnd = 0;
+effect(() => {
+  clearTimeout(solveEnd);
+  if (demandUpdating.value) solvingSince ??= performance.now();
+  // (a held edit's solve is sent just after the final before it: the same wait goes on)
+  // (the wait is over: its bar and its count of time left with it)
+  else solveEnd = window.setTimeout(() => { if (!demandUpdating.peek()) { solvingSince = null; solvePlace = { best: 0 }; editShown.all = editShown.view = null; } }, 1000);
+});
+// T-3925: a newer edit stopped the solve and started a new one: its wait starts from 0
+effect(() => {
+  if (!solveRestarted.value) return;
+  solvingSince = performance.now();
+  tagPlace = { best: 0 };
+  solvePlace = { best: 0 };
+  editShown.all = editShown.view = null;
+});
+/** a share of a wait, and whether it is bounded: past half on the bar only then (`barPlace`) */
+type Work = { share: number; bounded: boolean };
+/** the share of that wait passed, by the time left the hover shows: what has passed over that and what is left;
+ * null while no time left is known */
+function timedShare(): Work | null {
+  const left = solvingSince === null ? null : leftNow();
+  if (left === null || solvingSince === null) return null;
+  const el = performance.now() - solvingSince;
+  tickWork();
+  return { share: el / Math.max(1, el + left.ms), bounded: left.bounded };
 }
 /** T-2613: terrain has been downloading for TERRAIN_SLOW_MS (grids and masks for the clock worker, or
  * the hillshade's tiles), so a quick download on a pan never flashes the tag */
@@ -127,7 +183,7 @@ function terrainText(): string | null {
 }
 
 /** T-2693: how long each kind of wait took last time, ms, for a bar where nothing measures the work; the
- * first time, DEFAULT_WAIT_MS. A bar from this stops at 95% until the wait ends. */
+ * first time, DEFAULT_WAIT_MS. A guess: a bar from this stops at half until the wait ends (T-4264). */
 const lastWait = new Map<string, number>();
 const DEFAULT_WAIT_MS = 3000;
 let waitKind: string | null = null, waitSince = 0;
@@ -144,7 +200,7 @@ function trackWait(kind: string | null) {
 function timeShare(kind: string): number {
   waitTick.value;
   if (!waitTimer) waitTimer = window.setInterval(() => waitTick.value++, 250);
-  return Math.min(0.95, (performance.now() - waitSince) / (lastWait.get(kind) ?? DEFAULT_WAIT_MS));
+  return (performance.now() - waitSince) / (lastWait.get(kind) ?? DEFAULT_WAIT_MS);
 }
 function stopWaitTimer() {
   if (waitTimer) { clearInterval(waitTimer); waitTimer = 0; }
@@ -155,21 +211,26 @@ let workTimer = 0;
 function tickWork() {
   workTick.value;
   if (!workTimer) workTimer = window.setInterval(() => {
-    if (demandUpdating.peek() && demandWork.peek()) workTick.value++;
+    if (demandUpdating.peek()) workTick.value++;
     else { clearInterval(workTimer); workTimer = 0; }
   }, 250);
 }
-/** results published so far of the running solve's, when one runs */
-function roundShare(): number | null {
+/** the running solve's share, when one runs: bounded only by a time left from its workers' units (T-4264: the units
+ * done and the rounds published are guesses, since units differ by ten times and on one worker every round lands in the
+ * last seconds) */
+function solveShare(): Work | null {
+  // T-3868: by the time left, where it is known
+  const timed = demandUpdating.value ? timedShare() : null;
+  if (timed !== null) return timed;
   const { done, of } = demandStep.value;
   // T-2729: an edit's solve publishes only at each stage's end (its local solve while that is
   // awaited, then the whole one): the workers' units done instead, the unit in hand by its time
   const w = demandWork.value;
   if (demandUpdating.value && w) {
     const share = workShare(w, of === 2 && done === 0 ? 0 : 1, performance.now());
-    if (share !== null) { tickWork(); return Math.min(0.97, share); }
+    if (share !== null) { tickWork(); return { share, bounded: false }; }
   }
-  return demandUpdating.value && of > 0 ? Math.min(0.95, done / of) : null;
+  return demandUpdating.value && of > 0 ? { share: done / of, bounded: false } : null;
 }
 
 /** T-2756: a city-data download open this long means a slow connection (from a fast one each takes about a
@@ -200,6 +261,10 @@ effect(() => {
   else if (!on && ticking) { clearInterval(ticking); ticking = 0; }
 });
 
+/** T-3884: zoomed out, no zone in view, while a whole solve of several zones runs: the tag says so (T-1851 ties it to
+ * the zone in view otherwise, and a solve nobody sees looked like lost work) */
+const wholeSolveUnseen = computed(() => !viewedZone.value && demandUpdating.value && demandScope.value > 1 && !demandHeld.value);
+
 export function StatusTag() {
   // T-149, T-172: a city loading (at startup, after a pan, or construction reaching it) says how
   // far it has got
@@ -222,7 +287,8 @@ export function StatusTag() {
     : load ? t("statusTag.loadingData")
     : terrain ? terrain
     : mapWait ? mapWait
-    : !demandView.value ? (demandIdle.value ? null : t("statusTag.loadingDataDots")) // T-318: nothing to load over dead space
+    : wholeSolveUnseen.value ? t("statusTag.recomputingCities", { count: count(demandSolving.value?.size ?? demandScope.value) })
+    : !demandView.value ? (demandIdle.value || tripsOff.value ? null : t("statusTag.loadingDataDots")) // T-318: nothing to load over dead space; T-3851: nor with trips off
     // T-1493: the zone in view has figures but its bubbles are still on their way
     : bubblesWaiting.value ? t("statusTag.loadingDataDots")
     // T-3427: edits made while paused, held for the game to run ("Recalculate trips while paused" off)
@@ -238,42 +304,58 @@ export function StatusTag() {
     // T-3601: or an edit's whole solve still running after its local result showed (lines there hold the
     // longer trips of before the edit until its final)
     : clock.capped.value || editUnsettled.value ? t("statusTag.calculatingAfterChange") : null;
-  if (!busy) { trackWait(null); stopWaitTimer(); tickSlow(false); return null; }
+  if (!busy) { trackWait(null); stopWaitTimer(); tickSlow(false); tagGone(); return null; }
   // T-3427: edits held while paused: nothing is working, so a hover and no bar
   if (demandHeld.value && busy === t("statusTag.heldPaused")) {
-    trackWait(null); stopWaitTimer(); tickSlow(false);
+    trackWait(null); stopWaitTimer(); tickSlow(false); tagGone();
     return <div class="status-tag" role="status" data-tip={t("statusTag.heldPausedTip")}><span class="demand-busy">{busy}</span></div>;
   }
   const onTerrain = busy === terrain, terrainFailed = onTerrain && !terrainSlow.value;
   const onMap = !onTerrain && busy === mapWait;
   const base = onMap ? "" : onTerrain ? (terrainFailed ? t("statusTag.terrainFailTip") : "")
     : (loadFailure.value ? loadFailText(loadFailure.value) : undefined) ?? (zoneFailure ? zoneFailure : load && !loadingCardShown() ? t("statusTag.loadingTip", { cities: cityNames(load.cities), pct: Math.floor(load.fraction * 100), step: load.step })
-    : !demandView.value ? busy
-    : bubblesWaiting.value ? ""
+    : wholeSolveUnseen.value ? (demandWork.value && shownLeft() !== null ? afterChangeLeft() : "")
+    // T-4264: a wait behind a running solve has that solve's time left
+    : !demandView.value ? (demandUpdating.value && shownLeft() !== null ? afterChangeLeft() : busy)
+    : bubblesWaiting.value ? (demandUpdating.value && shownLeft() !== null ? afterChangeLeft() : "")
     : clickWait.value ? waitTip(clickWait.value)
     : busy === t("statusTag.calculatingAfterChange") ? afterChangeLeft()
     // (a wait past a game day at the cap, 6 min, says how far behind instead: the same time left)
     : behindDays.value >= 1 && busy === t("statusTag.behind", { count: behindDays.value }) && demandUpdating.value ? afterChangeLeft()
     // T-3599: the zone in view's trips recomputed after an edit
     : viewRecomputing.value && busy === recomputing() && demandUpdating.value && demandBehindFrom.value !== null ? afterChangeLeft("view")
+    // T-3876: a load's whole solve, timed by its workers' units as an edit's is
+    : viewRecomputing.value && busy === recomputing() && demandUpdating.value && demandWork.value && shownLeft() !== null ? afterChangeLeft()
     : "");
   const tip = [base, !onTerrain && clock.capped.value ? t("statusTag.capped", { cap: DEMAND_CAP }) : ""].filter(Boolean).join("\n") || undefined;
   const failed = onTerrain ? terrainFailed : !!loadFailure.value || !!zoneFailure;
-  // T-2693: a bar in every case: the load's own share, a zone's, the solve's rounds, the downloads finished,
-  // else the share of the last such wait that has passed
-  let kind = "solve", share: number | null = null;
+  // T-2693: a bar in every case: the load's own bar or a zone's (placed already), else the running solve's share, the
+  // downloads finished, or the share of the last such wait that has passed; T-4264: past half only where bounded
+  let kind = "solve", placedShare: number | null = null, work: Work | null = null;
   if (!failed) {
+    const zone = (id: CityId) => zoneLoads.value.get(id) ?? null;
     if (onMap) kind = "map";
-    else if (onTerrain) { kind = "terrain"; const left = groundNet.value.pending + shadeDownloads.value; share = terrainPeak > 1 ? 1 - left / terrainPeak : null; }
-    else if (load) { kind = "load"; share = load.fraction; }
-    else if (!demandView.value) kind = "data";
-    else if (bubblesWaiting.value) { kind = "bubbles"; share = zoneLoads.value.get(activeCity.value) ?? null; }
-    else if (clickWait.value) { kind = "click"; share = zoneLoads.value.get(clickWait.value) ?? roundShare(); }
-    else { share = roundShare() ?? zoneLoads.value.get(activeCity.value) ?? null; }
+    else if (onTerrain) { kind = "terrain"; const left = groundNet.value.pending + shadeDownloads.value; work = terrainPeak > 1 ? { share: 1 - left / terrainPeak, bounded: true } : null; }
+    else if (load) { kind = "load"; placedShare = load.fraction; }
+    else if (wholeSolveUnseen.value) work = solveShare();
+    else if (!demandView.value) { kind = "data"; placedShare = zone(activeCity.value); if (placedShare === null) work = solveShare(); }
+    else if (bubblesWaiting.value) { kind = "bubbles"; placedShare = zone(activeCity.value); if (placedShare === null) work = solveShare(); }
+    else if (clickWait.value) { kind = "click"; placedShare = zone(clickWait.value); if (placedShare === null) work = solveShare(); }
+    else { work = solveShare(); if (!work) placedShare = zone(activeCity.value); }
   }
   trackWait(failed ? null : kind);
-  const measured = share !== null;
-  if (!failed && !measured) share = timeShare(kind); else stopWaitTimer();
+  let share = 0;
+  if (failed) tagGone();
+  else if (placedShare !== null) { share = placedShare; tagGone(); }
+  else {
+    const guess = work ? work.share : timeShare(kind);
+    if (work) stopWaitTimer();
+    // (every work but the downloads' is the running solve's share)
+    const onSolve = !!work && !onTerrain;
+    if (onSolve) tagGone();
+    share = barPlace(onSolve ? solvePlace : placeFor(kind), guess, work?.bounded ? work.share : null);
+  }
+  if (failed || placedShare !== null) stopWaitTimer();
   // T-2756: a slow wait says why, where the page can tell
   tickSlow(!failed);
   slowTick.value;
@@ -285,6 +367,6 @@ export function StatusTag() {
   </button>;
   return <div class="status-tag" role="status" data-tip={tipAll}>
     <span class="demand-busy">{busy}</span>
-    {!failed && <LoadBar fraction={share!} step={busy} thin quiet={kind !== "load"} />}
+    {!failed && <LoadBar fraction={share} step={busy} thin quiet={kind !== "load"} />}
   </div>;
 }

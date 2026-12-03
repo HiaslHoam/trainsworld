@@ -28,8 +28,12 @@ const NO_RAIL: f64 = 2.;
 const NOT_MATCHED: f64 = 3.;
 /// T-3632: lines join the two ends' stations, but none runs a train between them this period
 const NO_TRAIN: f64 = 4.;
-/// T-3632: no road or flight joins the two places, so their pairs are never solved (`has_alt`)
+/// T-3632: no road or flight joins the two places, so their pairs are never solved (only with
+/// T-2216's rule off in a test)
 const NO_ALT: f64 = 5.;
+/// T-2216: no road or flight joins the two places, and transit costs too much against the drive
+/// over a bridge that is not there (`Params::bound_share` 0) for anyone to take it
+const CUT_OFF: f64 = 8.;
 
 /// Under this share of its pair's riders a route is not walked when no pair gave one at the usual
 /// bars (T-3724).
@@ -151,7 +155,9 @@ impl IntercityApi {
     /// routes not listed; why rail is not offered (0 offered, 1 the far place is not open here, 2
     /// no zone pair rail can serve, 3 no square matched a site, 4 the ends' stations are on one
     /// network but no path joins them this period, 5 no car or plane joins the two places, so the
-    /// pairs are never solved; the app's worker adds 6 and 7, `trip.ts`); the share of the trips on pairs
+    /// pairs are never solved (only in a test with T-2216's rule off); the app's worker adds 6 and 7,
+    /// `trip.ts`; 8 no car or plane joins them and transit costs over 4 times the drive over a
+    /// bridge that is not there, T-2216); the share of the trips on pairs
     /// rail can serve; the reference mode's perceived minutes (the car's, or the plane's where no
     /// car goes), trip weighted; zone pairs counted; then (T-1229) the everyday outings across a
     /// zone line between the two ends, as the pairs choose them: legs a day, rail legs and walking
@@ -293,7 +299,7 @@ impl IntercityApi {
         let mut oc = 0f64;
         // T-3632: why no rail, for the answer with none: some pair with no car or plane, some
         // pair joined by lines with no path this period
-        let (mut no_alt, mut no_train) = (false, false);
+        let (mut no_alt, mut no_train, mut cut_off) = (false, false, false);
         for &z in &near {
             for &b in &fars {
                 if z == b {
@@ -302,7 +308,7 @@ impl IntercityApi {
                 let (a, bb) = if dir == 0 { (z, b) } else { (b, z) };
                 let (za, zb) = (&m.zones[a], &m.zones[bb]);
                 let trips = m.eachway(za, zb);
-                if !m.pr(za.place, zb.place).has_alt() {
+                if !m.pr(za.place, zb.place).solved() {
                     no_alt = true;
                 }
                 if trips < m.rule.min_trips {
@@ -310,7 +316,7 @@ impl IntercityApi {
                 }
                 // T-1373, T-1374: a rush day's trips lean by their places and zones
                 let t = w[z] * trips * sh * (1. + (lean_sign(day as usize) * m.zone_lean(za, zb)) as f64);
-                let r = m.pr(za.place, zb.place);
+                let r = m.zone_rule(za, zb);
                 let (from, to) = (&m.places[za.place], &m.places[zb.place]);
                 let split = r.split_car(from, to);
                 let d = m.zone_km(za, zb) as f32;
@@ -342,8 +348,14 @@ impl IntercityApi {
                         let (rail_c, sum) = (mix.at(self.fare_d(a, f), p.soften(th0, alt.car)), mix.sum);
                         if sum > 0. {
                             let bt = p.mode_beta(alt.car);
-                            let v = ((-bt * (rail_c - alt.drive)).clamp(-80., 80.) as f64).exp();
-                            frac = v / (alt.rest as f64 + v);
+                            if r.bounded() {
+                                // T-2216: as the pass
+                                frac = p.bound_share(rail_c, alt.car, 0., 1.) as f64;
+                                cut_off |= frac <= 0.;
+                            } else {
+                                let v = ((-bt * (rail_c - alt.drive)).clamp(-80., 80.) as f64).exp();
+                                frac = v / (alt.rest as f64 + v);
+                            }
                             offered = true;
                             rc += tg * rail_c as f64;
                             rc_w += tg;
@@ -476,7 +488,7 @@ impl IntercityApi {
         }
         h[18] = n;
         if rail_all <= 0. {
-            h[14] = if no_alt { NO_ALT } else if no_train { NO_TRAIN } else { NO_RAIL };
+            h[14] = if no_alt { NO_ALT } else if cut_off { CUT_OFF } else if no_train { NO_TRAIN } else { NO_RAIL };
             h[13] = 1.;
             return h;
         }
@@ -488,14 +500,27 @@ impl IntercityApi {
             rep[stn as usize] = r as f64;
         }
         let mut body = vec![];
+        // T-4094: a merged group's stops by its centre (a market trip has no cells of its own)
+        let fold = self.svc.as_ref().and_then(|v| v.fold.as_ref().map(|f| (f, v)));
+        let centre = |st: u32| fold.map_or((0., 0.), |(_, v)| (v.st_x[st as usize], v.st_y[st as usize]));
+        let real = |r: f64, st: u32| match fold {
+            Some((f, _)) if r >= 0. => f.nearest(r as usize, centre(st).0, centre(st).1) as f64,
+            _ => r,
+        };
         for &((sa, sb), (x, xa, xb)) in &pairs {
-            body.extend([rep[sa as usize], rep[sb as usize], xa / x, xb / x, sk.r[sa as usize * s + sb as usize] as f64, x / rail_all, 0.]);
+            body.extend([real(rep[sa as usize], sa), real(rep[sb as usize], sb), xa / x, xb / x, sk.r[sa as usize * s + sb as usize] as f64, x / rail_all, 0.]);
         }
         let shares: Vec<f32> = pairs.iter().map(|&(_, (x, _, _))| (x / rail_all) as f32).collect();
-        let all_routes = pick_routes(&shares, |pi, min| {
+        let mut all_routes = pick_routes(&shares, |pi, min| {
             let (sa, sb) = pairs[pi].0;
             routes(g, &sk, p, sa as usize, sb as usize, min)
         });
+        if let Some((f, _)) = fold {
+            for (pi, _, legs) in all_routes.iter_mut() {
+                let (sa, sb) = pairs[*pi].0;
+                f.map_legs(legs, centre(sa), centre(sb));
+            }
+        }
         h[11] = pairs.len() as f64;
         h[12] = all_routes.len() as f64;
         h[13] = (1. - all_routes.iter().map(|r| r.1 as f64).sum::<f64>()).max(0.);

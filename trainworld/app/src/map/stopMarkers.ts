@@ -25,6 +25,7 @@ import { headingOnScreen } from "./stopHeading";
 import { headingChevron } from "./trackTagRows";
 import { queryClock } from "../workers/clockClient";
 import { GapFlash } from "./gapFlash";
+import { hoverStop } from "./lineToolAhead";
 import { tagLines } from "./labelLayout";
 import type { Overlay } from "./overlay";
 import { hot, onHot } from "./hovered";
@@ -40,6 +41,10 @@ export type StopTier =
   | "reroute"
   /** no track joins it to the line */
   | "cut"
+  /** a train line reaches it only over tram track (T-3889) */
+  | "tram"
+  /** a ferry port, which only ferry lines stop at (T-3911) */
+  | "port"
   /** adding it makes the line's trains reverse at a station where they did not (T-797) */
   | "reverse"
   /** the first stop, where a right click closes the line into a loop (T-798) */
@@ -64,6 +69,8 @@ const REASON_MS = 4000;
 /** T-3109: a finger held this long on a marker is a right click; it may move this far, CSS px */
 const LONG_PRESS_MS = 500;
 const PRESS_SLOP_PX = 8;
+/** the tiers a plain click refuses */
+const NO_CLICK_TIERS: ReadonlySet<StopTier> = new Set(["cut", "tram", "port"]);
 /** the tiers whose right click does something */
 const LOOP_TIERS: ReadonlySet<StopTier> = new Set(["close", "open", "turn", "unturn"]);
 
@@ -80,12 +87,12 @@ export function sizeAt(zoom: number): number {
 
 /**
  * The tiers as the clock worker works them out (`TrackApi::stop_tiers`, T-237): per station node
- * its tier, 0 on, 1 route, 2 reroute, 3 cut, 4 reverse, 5 close, 6 open, 7 turn, 8 unturn, and for 4
+ * its tier, 0 on, 1 route, 2 reroute, 3 cut, 4 reverse, 5 close, 6 open, 7 turn, 8 unturn, 9 tram, 10 port, and for 4
  * the station trains would reverse at (T-797), from the same search a click makes, so a station past
  * an end that the line can carry on to is on route.
  */
 function tiersFrom(d: Float64Array, w: WorldView, revAt: Map<string, string>): Map<string, StopTier> {
-  const names: StopTier[] = ["on", "route", "reroute", "cut", "reverse", "close", "open", "turn", "unturn"];
+  const names: StopTier[] = ["on", "route", "reroute", "cut", "reverse", "close", "open", "turn", "unturn", "tram", "port"];
   const byNum = new Map(w.save.stations.map((s) => [s.num, s.id]));
   const out = new Map<string, StopTier>();
   revAt.clear();
@@ -130,7 +137,8 @@ function stopTiers(w: WorldView, line: LineInput): Map<string, StopTier> {
   const n = plan.length;
   const loop = n >= 3 && plan[0] === plan[n - 1];
   for (const s of w.save.stations) {
-    if (loop && s.id === plan[0]) out.set(s.id, "open");
+    if (s.port) out.set(s.id, "port");
+    else if (loop && s.id === plan[0]) out.set(s.id, "open");
     else if (stops.has(s.id)) out.set(s.id, "on");
     else if (!plan.length) out.set(s.id, "route");
     else if (hasRoute) out.set(s.id, routeNodes.has(s.num) ? "route" : joined.has(s.num) ? "reroute" : "cut");
@@ -152,7 +160,7 @@ interface Mark {
 }
 
 /** In the order a click prefers when markers overlap: the stops, then the ones that can be added. */
-const RANK: Record<StopTier, number> = { on: 3, close: 3, open: 3, turn: 3, unturn: 3, route: 2, reroute: 1, reverse: 1, cut: 0 };
+const RANK: Record<StopTier, number> = { on: 3, close: 3, open: 3, turn: 3, unturn: 3, route: 2, reroute: 1, reverse: 1, cut: 0, tram: 0, port: 0 };
 
 export class StopMarkers {
   private box: HTMLDivElement;
@@ -176,6 +184,10 @@ export class StopMarkers {
   private asked = 0;
   /** the clock worker's last tiers for the line being edited */
   private fromWorker: Map<string, StopTier> | null = null;
+  /** T-4223: the line's stops those tiers are for, joined */
+  private workerStops: string | null = null;
+  /** T-4223: a right click made before the worker's tiers for the line's stops were in, made once they are */
+  private loopWait: { line: number; id: string; px: number; py: number } | null = null;
   /** for a "reverse" station, the station trains would reverse at, "" for a bare track end */
   private revAt = new Map<string, string>();
   private tram = false;
@@ -236,6 +248,8 @@ export class StopMarkers {
         this.line = null;
         this.seenLine = null;
         this.fromWorker = null;
+        this.workerStops = null;
+        this.loopWait = null;
         this.tiers = new Map();
         this.hideTag();
         this.gapAsked++;
@@ -253,6 +267,7 @@ export class StopMarkers {
       // T-3123: with no line here, the last line's markers would stay up, unmoved by the camera
       this.box.style.display = this.line ? "" : "none";
       if (!this.line) {
+        this.loopWait = null;
         this.hideTag();
         return;
       }
@@ -264,15 +279,21 @@ export class StopMarkers {
       this.names = new Map(w.save.stations.map((s) => [s.id, s.name]));
       // After an edit to the same line the worker's last tiers stand until its new answer, with only
       // the stops changed; the estimate disagrees with them past the line's ends, and showing it in
-      // between made markers change and change back (T-648).
+      // between made markers change and change back (T-648). With the stops as they were (another
+      // state of the same edit, ground landing) they stand whole, loops included (T-4223).
       const estimate = stopTiers(w, this.line);
+      const stopsKey = planStopsOf(this.line).join();
       if (sameLine && this.fromWorker) {
+        const same = this.workerStops === stopsKey;
         const stops = new Set(planStopsOf(this.line));
         for (const s of estimate.keys()) {
           const was = this.fromWorker.get(s);
-          if (!stops.has(s) && was !== undefined && was !== "on") estimate.set(s, was);
+          if (was !== undefined && (same || (!stops.has(s) && was !== "on"))) estimate.set(s, was);
         }
-      } else this.fromWorker = null;
+      } else {
+        this.fromWorker = null;
+        this.workerStops = null;
+      }
       this.tiers = estimate;
       this.applyGuesses();
       // the clock worker's tiers, from the line tool's own search (T-237), replace this estimate
@@ -280,9 +301,11 @@ export class StopMarkers {
       void queryClock({ what: "stopTiers", line: id }).then((d) => {
         if (!d || asked !== this.asked || world.peek() !== w || !this.line) return;
         this.tiers = this.fromWorker = tiersFrom(d, w, this.revAt);
+        this.workerStops = stopsKey;
         this.applyGuesses();
         this.place();
         this.overlay.invalidate();
+        this.loopWaited();
       });
       this.place();
       // the network the renderer holds follows the world a moment later
@@ -321,6 +344,7 @@ export class StopMarkers {
     if (!g) return;
     if (--g.n > 0) return;
     this.guess.delete(gk);
+    this.loopWaited();
     if (this.line?.num !== line) return;
     const isStop = planStopsOf(this.line).includes(key), shownStop = this.tierOf(key) === "on";
     if (isStop === shownStop) return;
@@ -371,7 +395,7 @@ export class StopMarkers {
       }
       // a stop that closes, opens or turns a loop is drawn as the stop it is
       const stop = tier === "on" || tier === "close" || tier === "open" || tier === "turn" || tier === "unturn";
-      const cls = "stop-mark " + (stop ? "on" : tier) + (lit.has(id) ? " hot" : "");
+      const cls = "stop-mark " + (stop ? "on" : tier === "tram" || tier === "port" ? "cut" : tier) + (lit.has(id) ? " hot" : "");
       if (m.cls !== cls) {
         m.cls = cls;
         m.el.className = cls;
@@ -456,6 +480,8 @@ export class StopMarkers {
         const at = this.revAt.get(id);
         return [name, at === "" ? t("stopMarkers.reverseEnd", { tram: this.tram }) : this.names.get(at ?? "") ? t("stopMarkers.reverseAt", { name: this.names.get(at ?? ""), tram: this.tram }) : t("stopMarkers.reverseSome", { tram: this.tram }), ...shiftAdd];
       }
+      case "tram": return [name, t("issues.tramTrack")];
+      case "port": return [name, t("issues.portStop")];
       default: return [name, t("stopMarkers.noTrack")];
     }
   }
@@ -481,6 +507,8 @@ export class StopMarkers {
       if (this.reasonFor === null) this.hideTag();
       return;
     }
+    // (a click there adds or takes out a stop: its path is read ahead, T-4147, T-4097)
+    if (this.line && !NO_CLICK_TIERS.has(this.tierOf(id))) hoverStop(this.line.num, Number(id));
     if (this.reasonFor !== null && this.reasonFor !== id) this.hideTag();
     if (this.reasonFor === null) this.showTag(this.words(id), px, py);
   }
@@ -493,6 +521,14 @@ export class StopMarkers {
     if (loopTap.peek()) {
       loopTap.value = false;
       return this.loopAt(id, px, py);
+    }
+    const refused = this.tierOf(id);
+    if (refused === "tram" || refused === "port") {
+      this.hideTag();
+      this.reasonFor = id;
+      this.showTag([t(refused === "port" ? "issues.portStop" : "issues.tramTrack")], px, py, true);
+      this.reasonTimer = window.setTimeout(() => this.hideTag(), REASON_MS);
+      return;
     }
     if (this.tierOf(id) === "cut") {
       const name = this.names.get(id) ?? t("stopMarkers.thatStation");
@@ -507,19 +543,53 @@ export class StopMarkers {
     // a shift-click on a stop keeps it a stop
     if (!(shift && this.tierOf(id) === "on")) this.guessClick(id);
     this.toggle(Number(id), shift);
+    // T-4097: what a second click here would draw, read behind this one
+    if (this.line) hoverStop(this.line.num, Number(id));
   }
 
   /** T-3109: a right click (or a long press) on the marker of station `id`: the loop there closed, opened or
    * turned round, or a word that there is none. */
   private loopAt(id: string, px: number, py: number) {
+    if (!this.line) return;
+    // T-4223: the page's own estimate never offers a loop, so until the worker's tiers for the line's stops are in
+    // (a moment after each stop click; many seconds on a big network) the right click waits for them
+    if (!this.tiersFresh()) {
+      this.loopWait = { line: this.line.num, id, px, py };
+      return;
+    }
     const tier = this.tierOf(id);
     this.hideTag();
     if (LOOP_TIERS.has(tier)) return this.loop(Number(id), tier);
     // T-3118: any stop of a loop opens it there
     if (tier === "on" && this.closedLine()) return this.loop(Number(id), "open");
     this.reasonFor = id;
-    this.showTag([this.names.get(id) ?? t("stopMarkers.station"), t("stopMarkers.noLoop")], px, py, true);
+    this.showTag([this.names.get(id) ?? t("stopMarkers.station"), this.noLoopWhy(id)], px, py, true);
     this.reasonTimer = window.setTimeout(() => this.hideTag(), REASON_MS);
+  }
+
+  /** T-4223: why a right click on station `id` makes no loop: at an end of an open line the track would make its
+   * trains reverse (`close_path`), elsewhere only the ends close one */
+  private noLoopWhy(id: string): string {
+    const s = this.line ? planStopsOf(this.line) : [];
+    if (s.length < 2 || this.closedLine()) return t("stopMarkers.noLoop");
+    if (id === s[0] || id === s[s.length - 1]) return t("stopMarkers.noLoopEnd", { tram: this.tram });
+    return t("stopMarkers.noLoopMiddle");
+  }
+
+  /** T-4223: the tiers on hand are the worker's for the line's stops as they are, with no stop click of it still out */
+  private tiersFresh(): boolean {
+    if (!this.line) return false;
+    const head = `${this.line.num}:`;
+    for (const k of this.guess.keys()) if (k.startsWith(head)) return false;
+    return this.workerStops === planStopsOf(this.line).join();
+  }
+
+  /** T-4223: the right click that waited for the worker's tiers, made once they are in */
+  private loopWaited() {
+    const q = this.loopWait;
+    if (!q || !this.tiersFresh()) return;
+    this.loopWait = null;
+    if (this.line?.num === q.line) this.loopAt(q.id, q.px, q.py);
   }
 
   /** the line being edited is a loop: its last stop is its first */

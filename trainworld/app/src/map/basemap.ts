@@ -15,11 +15,13 @@ import { signal } from "@preact/signals";
 import { SHADES, type ShadeColours } from "../game/shades";
 import { display, SAT_INK_FLIP, shade, type Shade } from "../game/ui";
 import { styleUp } from "./styleReady";
-import { busRoadFilter, railRoadFilter } from "./busRoads";
+import { busRoadFilter, fastRoadExpr, railRoadFilter } from "./busRoads";
+import { townGeometry } from "./townArea";
 import { demBytes, flattenDem, onRedraw } from "./demFlat";
 import { canvasReadsTrue } from "./canvasRead";
+import { OPENFREEMAP, TILEJSON_PROTOCOL, checkStyle, openMapTiles, routedTileJson } from "./openMapTiles";
 
-const POSITRON = "https://tiles.openfreemap.org/styles/positron";
+const POSITRON = `${OPENFREEMAP}styles/positron`;
 /** The one font stack every basemap label uses: Regular only, Zen Maru has no italic. */
 const FONT = ["Zen Maru Gothic Regular", "Noto Sans Regular"];
 const RTL_PLUGIN = "rtl/mapbox-gl-rtl-text.min.js";
@@ -82,6 +84,12 @@ const TERRAIN_CREDIT = '<a href="https://github.com/tilezen/joerd/blob/master/do
 const USGS_PROTOCOL = "twusgs";
 const USGS_TILES = "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile";
 const USGS_BLANK_BYTES = 3000;
+let tileJsonProtocolAdded = false;
+function addTileJsonProtocol() {
+  if (tileJsonProtocolAdded) return;
+  tileJsonProtocolAdded = true;
+  maplibregl.addProtocol(TILEJSON_PROTOCOL, async (params) => ({ data: await openMapTiles(params.url) }));
+}
 let usgsProtocolAdded = false;
 function addUsgsProtocol() {
   if (usgsProtocolAdded) return;
@@ -284,6 +292,7 @@ export function loadBasemap(map: maplibregl.Map) {
   demMap = map;
   addDemProtocol();
   addUsgsProtocol();
+  addTileJsonProtocol();
   onRedraw((tiles) => { if (styleUp(map) && map.getSource(DEM)) map.refreshTiles(DEM, tiles); });
   const key = (c: { z: number; x: number; y: number }) => `${c.z}/${c.x}/${c.y}`;
   map.on("sourcedataloading", (e) => {
@@ -293,6 +302,13 @@ export function loadBasemap(map: maplibregl.Map) {
   });
   map.on("idle", () => checkBasemapWait(map));
   map.on("error", () => checkBasemapWait(map));
+  // T-4275: an error before the style is in may be a blocker refusing OpenFreeMap's whole host (ui/BasemapNote.tsx)
+  let styleChecked = false;
+  map.on("error", () => {
+    if (styleChecked || styleUp(map)) return;
+    styleChecked = true;
+    void checkStyle(POSITRON);
+  });
   map.on("sourcedata", (e) => {
     if (e.sourceId !== VECTOR_SOURCE) return;
     checkBasemapWait(map);
@@ -330,6 +346,9 @@ let shadeAs: [Shade, number] = ["light", 1];
 function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecification {
   // Absolute, from the page's own URL, so it works under /trainworld/ and on any host.
   style.glyphs = new URL("fonts/", document.baseURI).href + "{fontstack}/{range}.pbf";
+  // T-4275: the vector tiles by whichever route a tracker list leaves open (openMapTiles.ts)
+  const vector = style.sources[VECTOR_SOURCE];
+  if (vector?.type === "vector" && vector.url) vector.url = routedTileJson(vector.url);
   basemapSymbols = [];
   themed = [];
   missed = false;
@@ -365,6 +384,7 @@ function restyle(style: maplibregl.StyleSpecification): maplibregl.StyleSpecific
       if (layout["text-field"] !== undefined) {
         layout["text-font"] = FONT;
         layout["text-field"] = guardEnglishName(layout["text-field"]);
+        if ((layout["symbol-placement"] ?? "point") === "point") layout["text-field"] = guardWrapMarks(layout["text-field"]);
         // T-1692: plain one-colour text, no halo (a halo in the land colour shows as an outline over shade)
         paint["text-halo-width"] = 0;
         L["text-color"] = placeNameInk("light");
@@ -501,6 +521,8 @@ export function setBasemapShade(map: maplibregl.Map, s: Shade, contrast: number)
     map.setPaintProperty(t.id, t.key as any, atContrast(v, t.how, land, satOn && t.how !== "fade" ? 0 : contrast));
   }
   if (satOn) paintSatellite(map);
+  // T-3913: the town covered in the land as now painted
+  if (hintOn.bus) setTownFill(map, true);
 }
 
 /**
@@ -513,6 +535,35 @@ function guardEnglishName(e: unknown): unknown {
     return ["case", [">=", ["length", ["to-string", ["coalesce", ["get", "name_en"], ""]]], 3],
       ["get", "name_en"], ["coalesce", ["get", "name:latin"], ["get", "name"]]];
   return e.map(guardEnglishName);
+}
+
+/**
+ * T-3842: spacing marks that MapLibre 6.13-6.19 joins to the letter before only when the text around them holds some
+ * other mark (its `textCanContainGraphemeClusters` leaves them out, `canCombineGraphemes` takes every gc=Mc). A
+ * wrapped label whose line holds these but no such other mark is re-split into more clusters than it had sections
+ * for, and the worker throws ("Cannot use 'in' operator to search for 'imageName'"), losing the whole tile: roads,
+ * water and all. Mostly Burmese (aa, visarga), Shan and Karen tones; Tai Tham, Myanmar Extended-A and Ahom too.
+ * Myanmar's letters are in the list as well, so every Myanmar-script name goes the same way: Burmese is in nearly
+ * every name with those marks, and villages with and without their Burmese line would read as a fault.
+ */
+const WRAP_MARKS = [
+  [0x102b, 0x102c], [0x1038, 0x1038], [0x1062, 0x1064], [0x1067, 0x106d], [0x1083, 0x1083], [0x1087, 0x108c],
+  [0x108f, 0x108f], [0x109a, 0x109c], [0x1a61, 0x1a61], [0x1a63, 0x1a64], [0xaa7b, 0xaa7b], [0xaa7d, 0xaa7d],
+  [0x11720, 0x11721],
+  // Myanmar letters: Burmese, Pali, Mon, Karen, Shan, Palaung
+  [0x1000, 0x102a], [0x103f, 0x103f], [0x1050, 0x1055], [0x105a, 0x105d], [0x1061, 0x1061], [0x1065, 0x1066],
+  [0x106e, 0x1070], [0x1075, 0x1081], [0x108e, 0x108e],
+].flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => String.fromCodePoint(a + i)));
+const hasWrapMark = (s: unknown) => ["any", ...WRAP_MARKS.map((c) => ["in", c, s])];
+
+/** T-3842: a point label whose place name holds one of those shows its Latin name alone, or no name where it has
+ * none. Only point labels wrap; a line label is laid out as one line. Tested on the `name` property, not the label
+ * text: a `var` is evaluated afresh at every use, so testing a bound label would build it once per character. */
+function guardWrapMarks(field: unknown): unknown {
+  const latin = ["coalesce", ["get", "name:latin"], ""];
+  return ["case", hasWrapMark(["coalesce", ["get", "name"], ""]),
+    ["case", hasWrapMark(latin), "", latin],
+    field];
 }
 
 /** T-1270: the hillshade on or off (and the water drawn over it with it); the shade never on the lighter map. */
@@ -528,17 +579,17 @@ let hillshadeOn = false;
 /** T-2883: in bus placing mode, the roads a bus may drive are tinted faintly over the basemap's own
  * roads, and a one-way street gets arrows pointing the way traffic runs; T-2998: with Tram in the track
  * tool and the street snap on, the streets a tram may follow, in green. Colour light, dark, opacity light, dark. */
-const ONEWAY_ARROW = "bus-oneway-arrow";
+const ONEWAY_ARROW = "bus-oneway-arrow", ONEWAY_ARROW_FAST = "bus-oneway-arrow-fast";
 const ONEWAY_LAYER = "bus_roads_oneway";
 /** A chevron pointing right, the direction `symbol-placement: line` treats as forward along the road. */
-function onewayArrow(dark: boolean): { width: number; height: number; data: Uint8ClampedArray } {
+function onewayArrow(colour: string): { width: number; height: number; data: Uint8ClampedArray } {
   const s = 32;
-  if (!canvasReadsTrue()) return { width: s, height: s, data: chevronPixels(s, dark ? [0x3f, 0xd0, 0xc4] : [0x1a, 0x9e, 0x94]) };
+  if (!canvasReadsTrue()) return { width: s, height: s, data: chevronPixels(s, [1, 3, 5].map((i) => parseInt(colour.slice(i, i + 2), 16))) };
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = s;
   const g = canvas.getContext("2d", { willReadFrequently: true })!;
   g.clearRect(0, 0, s, s);
-  g.strokeStyle = dark ? "#3fd0c4" : "#1a9e94";
+  g.strokeStyle = colour;
   g.lineWidth = 3.5;
   g.lineCap = "butt";
   g.lineJoin = "miter";
@@ -574,16 +625,19 @@ function chevronPixels(s: number, [r, g, b]: number[]): Uint8ClampedArray {
     }
   return px;
 }
+/** the arrows in the hint's colours: its teal, and on a fast road its blue */
 function ensureOnewayArrow(map: maplibregl.Map, dark: boolean) {
-  const image = onewayArrow(dark);
-  if (map.hasImage(ONEWAY_ARROW)) map.updateImage(ONEWAY_ARROW, image);
-  else map.addImage(ONEWAY_ARROW, image);
+  for (const [id, colour] of [[ONEWAY_ARROW, ROAD_HINTS.bus.colour[+dark]], [ONEWAY_ARROW_FAST, BUS_FAST_COLOUR[+dark]]]) {
+    const image = onewayArrow(colour);
+    if (map.hasImage(id)) map.updateImage(id, image);
+    else map.addImage(id, image);
+  }
 }
 const ROAD_HINTS = {
   // T-3014: both a quarter wider and from a zoom further out (the road tiles carry the minor streets from 12, so
   // at 11 the hint is the major ones)
   bus: { id: "bus_roads_hint", filter: () => busRoadFilter(), colour: ["#1a9e94", "#3fd0c4"], opacity: [0.55, 0.38], minzoom: 11, width: 1.25 },
-  tram: { id: "tram_roads_hint", filter: () => busRoadFilter(false), colour: ["#3f9a1c", "#86d65a"], opacity: [0.55, 0.38], minzoom: 11, width: 1.25 },
+  tram: { id: "tram_roads_hint", filter: () => busRoadFilter(), colour: ["#3f9a1c", "#86d65a"], opacity: [0.55, 0.38], minzoom: 11, width: 1.25 },
   // T-3129: the main roads rail track snaps to
   rail: { id: "rail_roads_hint", filter: () => railRoadFilter(), colour: ["#c2661a", "#f0a050"], opacity: [0.6, 0.45], minzoom: 9, width: 1.5 },
 } as const;
@@ -605,6 +659,102 @@ export function setRailRoadHint(map: maplibregl.Map, on: boolean) {
 function repaintRoadHints(map: maplibregl.Map) {
   for (const k of Object.keys(hintOn) as RoadHint[]) if (hintOn[k]) setRoadHint(map, k, true);
 }
+/** T-3829 (Anita picked it from three): the bus hint draws the roads a bus runs fastest on (`fastRoadExpr`) in
+ * blue, a little wider, the other roads in its teal. */
+const BUS_FAST_COLOUR = ["#3a4fb0", "#a6bcff"], BUS_FAST_OPACITY = [0.85, 0.9], BUS_FAST_WIDTH = 1.2;
+/** T-3901: the bus hint's colour of a fast or an ordinary road in the current shade, for a speed tag over it */
+export function busRoadColour(fast: boolean): string {
+  const dark = shadeAs[0] === "dark" ? 1 : 0;
+  return fast ? BUS_FAST_COLOUR[dark] : ROAD_HINTS.bus.colour[dark];
+}
+/** the hint's width at each zoom, `mul` times (a number or a per-road expression) */
+const hintWidth = (w: number, mul: unknown = 1) =>
+  zoomWidth(11, 0.4 * w, 12, 0.5 * w, 14, w, 16, 2.5 * w, 20, 10 * w).map((s, i) => (i >= 4 && i % 2 === 0 && mul !== 1 ? ["*", s, mul] : s));
+const byFast = (fast: unknown, slow: unknown) => ["case", fastRoadExpr(), fast, slow];
+/** the hint's paint, with `mul` its width per road over the plain hint's (the one-way arrows follow it) */
+function hintPaint(kind: RoadHint, dark: 0 | 1): { colour: unknown; opacity: unknown; width: unknown; mul: unknown } {
+  const h = ROAD_HINTS[kind];
+  if (kind !== "bus") return { colour: h.colour[dark], opacity: h.opacity[dark], width: hintWidth(h.width), mul: 1 };
+  const mul = byFast(BUS_FAST_WIDTH, 1);
+  return { colour: byFast(BUS_FAST_COLOUR[dark], h.colour[dark]), opacity: byFast(BUS_FAST_OPACITY[dark], h.opacity[dark]), width: hintWidth(h.width, mul), mul };
+}
+/** T-3913: the bus hint tints the ground by where a bus is in town for BRT (`townArea.ts`), under the streets: `town`
+ * tints the town, `country` what is out of town (drawn over the whole world, then the town covered in the land's own
+ * colour), each light and dark. `?town=<letter>` picks one and keeps it in this browser. Streets keep their colours:
+ * splitting the street layer by `within` miscoloured whole tiles (notes/T-3913.md). */
+interface Tint { colour: [string, string]; opacity: [number, number] }
+const TOWN_GREEN: Tint = { colour: ["#22a43c", "#5fd070"], opacity: [0.044, 0.034] };
+const TOWN_TEAL: Tint = { colour: ["#1a9e94", "#3fd0c4"], opacity: [0.14, 0.12] };
+const TOWN_VIOLET: Tint = { colour: ["#7a4fc0", "#a98cf0"], opacity: [0.14, 0.12] };
+const COUNTRY_KHAKI: Tint = { colour: ["#9a8a3a", "#c8b468"], opacity: [0.2, 0.14] };
+const COUNTRY_ROSE: Tint = { colour: ["#c8505e", "#e88090"], opacity: [0.16, 0.12] };
+// a: green town (landed); b: violet town; c: rose out of town; now: the first teal town; khaki: out of town khaki
+const TOWN_LOOKS: Record<string, { town?: Tint; country?: Tint }> = {
+  none: {},
+  a: { town: TOWN_GREEN },
+  b: { town: TOWN_VIOLET },
+  c: { country: COUNTRY_ROSE },
+  now: { town: TOWN_TEAL },
+  khaki: { country: COUNTRY_KHAKI },
+};
+const TOWN_LOOK_DEFAULT = "a";
+const townLook = (() => {
+  let k = TOWN_LOOK_DEFAULT;
+  try {
+    const asked = new URLSearchParams(location.search).get("town");
+    if (asked && asked in TOWN_LOOKS) localStorage.setItem("twTownLook", asked);
+    const kept = localStorage.getItem("twTownLook");
+    if (kept && kept in TOWN_LOOKS) k = kept;
+  } catch {
+    // no storage: the default
+  }
+  return TOWN_LOOKS[k];
+})();
+const TOWN_SOURCE = "bus_town", WORLD_SOURCE = "bus_world";
+const TOWN_FILL = "bus_town_fill", COUNTRY_FILL = "bus_country_fill", TOWN_MASK = "bus_town_mask";
+let townTimer: ReturnType<typeof setTimeout> | undefined;
+/** T-3913: the town's polygons changed: drawn again a moment later, once a burst of packs is in */
+export function townChanged(map: maplibregl.Map) {
+  clearTimeout(townTimer);
+  townTimer = setTimeout(() => {
+    if (hintOn.bus) setTownFill(map, true);
+  }, 300);
+}
+/** T-3913: the ground's tints under the bus hint, in the look's layers */
+function setTownFill(map: maplibregl.Map, on: boolean) {
+  const geometry = on ? townGeometry() : null;
+  const look = townLook;
+  const ids = [TOWN_FILL, COUNTRY_FILL, TOWN_MASK];
+  if (!styleUp(map)) return;
+  if (!on || !(look.town || look.country)) {
+    for (const id of ids) if (map.getLayer(id)) map.removeLayer(id);
+    for (const id of [TOWN_SOURCE, WORLD_SOURCE]) if (map.getSource(id)) map.removeSource(id);
+    return;
+  }
+  const dark = shadeAs[0] === "dark" ? 1 : 0;
+  // out of town where no pack's street speeds are in, as in the sim
+  const data = { type: "FeatureCollection" as const, features: geometry ? [{ type: "Feature" as const, properties: {}, geometry }] : [] };
+  const src = map.getSource(TOWN_SOURCE) as maplibregl.GeoJSONSource | undefined;
+  if (src) src.setData(data);
+  else map.addSource(TOWN_SOURCE, { type: "geojson", data, tolerance: 0 });
+  const put = (id: string, source: string, colour: string, opacity: number, before: string | undefined) => {
+    if (map.getLayer(id)) {
+      map.setPaintProperty(id, "fill-color", colour);
+      map.setPaintProperty(id, "fill-opacity", opacity);
+    } else map.addLayer({ id, type: "fill", source, minzoom: ROAD_HINTS.bus.minzoom, paint: { "fill-color": colour, "fill-opacity": opacity, "fill-antialias": false } }, before);
+  };
+  const layers = map.getStyle().layers;
+  // the town's tint under the water and the roads: the ground of the town only
+  if (look.town) put(TOWN_FILL, TOWN_SOURCE, look.town.colour[dark], look.town.opacity[dark], map.getLayer("water") ? "water" : layers.find((l) => l.type === "line")?.id);
+  if (look.country) {
+    if (!map.getSource(WORLD_SOURCE)) map.addSource(WORLD_SOURCE, { type: "geojson", data: { type: "Polygon", coordinates: [[[-180, -85], [180, -85], [180, 85], [-180, 85], [-180, -85]]] } });
+    // right over the land, under imagery, parks and everything else
+    const above = layers.slice(layers.findIndex((l) => l.type === "background") + 1).find((l) => !ids.includes(l.id))?.id;
+    const land = map.getLayer("background") ? (map.getPaintProperty("background", "background-color") as string) : SHADES[shadeAs[0]].land;
+    put(COUNTRY_FILL, WORLD_SOURCE, look.country.colour[dark], look.country.opacity[dark], above);
+    put(TOWN_MASK, TOWN_SOURCE, land, 1, above);
+  }
+}
 function setRoadHint(map: maplibregl.Map, kind: RoadHint, on: boolean) {
   hintOn[kind] = on;
   if (!styleUp(map)) return;
@@ -612,25 +762,28 @@ function setRoadHint(map: maplibregl.Map, kind: RoadHint, on: boolean) {
   if (!on) {
     if (map.getLayer(h.id)) map.removeLayer(h.id);
     if (kind === "bus" && map.getLayer(ONEWAY_LAYER)) map.removeLayer(ONEWAY_LAYER);
+    if (kind === "bus") setTownFill(map, false);
     return;
   }
   const style = map.getStyle();
   if (!style || !map.getLayer("highway_minor") || !map.getSource(VECTOR_SOURCE)) return;
-  const colour = h.colour[dark], opacity = h.opacity[dark];
+  const p = hintPaint(kind, dark);
   const before = style.layers.find((l) => l.type === "symbol")?.id;
   if (map.getLayer(h.id)) {
-    map.setPaintProperty(h.id, "line-color", colour);
-    map.setPaintProperty(h.id, "line-opacity", opacity);
+    map.setPaintProperty(h.id, "line-color", p.colour as maplibregl.ExpressionSpecification);
+    map.setPaintProperty(h.id, "line-opacity", p.opacity as maplibregl.ExpressionSpecification);
+    map.setPaintProperty(h.id, "line-width", p.width as maplibregl.ExpressionSpecification);
   } else {
     map.addLayer({
       id: h.id, type: "line", source: VECTOR_SOURCE, "source-layer": "transportation", minzoom: h.minzoom,
       filter: h.filter() as maplibregl.FilterSpecification,
       layout: { "line-cap": "round", "line-join": "round" },
-      paint: { "line-color": colour, "line-opacity": opacity, "line-width": zoomWidth(11, 0.4 * h.width, 12, 0.5 * h.width, 14, h.width, 16, 2.5 * h.width, 20, 10 * h.width) as maplibregl.ExpressionSpecification },
+      paint: { "line-color": p.colour as string, "line-opacity": p.opacity as number, "line-width": p.width as maplibregl.ExpressionSpecification },
     }, before);
   }
   if (kind === "bus") {
-    if (busOneWayOn) setBusOnewayArrows(map, dark === 1, before);
+    setTownFill(map, true);
+    if (busOneWayOn) setBusOnewayArrows(map, dark === 1, before, p.mul);
     else if (map.getLayer(ONEWAY_LAYER)) map.removeLayer(ONEWAY_LAYER);
   }
 }
@@ -639,10 +792,13 @@ function setRoadHint(map: maplibregl.Map, kind: RoadHint, on: boolean) {
  * runs. `oneway` -1 is drawn against the line. They wait until the streets are close enough to draw
  * on, and go when the bus tool is off. */
 const ONEWAY_MINZOOM = 15;
-function setBusOnewayArrows(map: maplibregl.Map, dark: boolean, before: string | undefined) {
+function setBusOnewayArrows(map: maplibregl.Map, dark: boolean, before: string | undefined, mul: unknown) {
   ensureOnewayArrow(map, dark);
+  // the chevron's stroke is 3.5 px at size 1: sized to 1.2 x the road hint's own stroke at each zoom
+  const size = ["interpolate", ["exponential", 1.4], ["zoom"], ...[14, 0.43, 16, 1.06, 20, 4.24].map((s, i) => (i % 2 && mul !== 1 ? ["*", s, mul] : s))] as maplibregl.ExpressionSpecification;
   if (map.getLayer(ONEWAY_LAYER)) {
     map.setLayerZoomRange(ONEWAY_LAYER, ONEWAY_MINZOOM, 24);
+    map.setLayoutProperty(ONEWAY_LAYER, "icon-size", size);
     return;
   }
   map.addLayer({
@@ -651,9 +807,8 @@ function setBusOnewayArrows(map: maplibregl.Map, dark: boolean, before: string |
     layout: {
       "symbol-placement": "line",
       "symbol-spacing": 90,
-      "icon-image": ONEWAY_ARROW,
-      // the chevron's stroke is 3.5 px at size 1: sized to 1.2 x the road hint's own stroke at each zoom
-      "icon-size": ["interpolate", ["exponential", 1.4], ["zoom"], 14, 0.43, 16, 1.06, 20, 4.24] as maplibregl.ExpressionSpecification,
+      "icon-image": byFast(ONEWAY_ARROW_FAST, ONEWAY_ARROW) as maplibregl.ExpressionSpecification,
+      "icon-size": size,
       "icon-rotate": ["case", ["==", ["to-number", ["get", "oneway"]], -1], 180, 0] as maplibregl.ExpressionSpecification,
       "icon-rotation-alignment": "map",
       "icon-allow-overlap": true,

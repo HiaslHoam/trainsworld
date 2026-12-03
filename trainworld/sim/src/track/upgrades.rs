@@ -1,6 +1,6 @@
 //! Station upgrades (T-1281, notes/T-1281.md): bits of a station's saved flags, their prices and
 //! the turning rules they change. Bought on a blueprint station with it, or paid at once on a
-//! constructed one; removing a constructed one refunds nothing.
+//! constructed one; removing a constructed one refunds nothing. Each pays `UPKEEP_SHARE` of its price a day.
 
 use super::params::{level_mult, TrackKind, BASE_COST_PER_KM, HSR_COST, MAX_LEVEL, MIN_LEVEL, WATER_COST};
 
@@ -20,6 +20,10 @@ pub const ALL: u8 = TERMINAL | PARK_RIDE | WAITING_ROOM | PASSING;
 /// `BUILDING_CHANGE` of its fixed minutes (the walk whole), and a wait there counts as in a
 /// waiting room (T-2276).
 pub const IN_BUILDING: u8 = 16;
+/// A BRT station (T-3378): set in demand's snapshot alone (the clock worker), never bought or saved. A wait
+/// there counts as in a waiting room (T-4012: built in, so none is sold there), and it takes a tram stop's slot among
+/// a cell's nearest stations (`access::TRAM_SLOTS`).
+pub const BRT_STATION: u8 = 32;
 
 /// The terminal's price: this much double track at the station's level.
 pub const TERMINAL_KM: f64 = 1.0;
@@ -27,6 +31,8 @@ pub const TERMINAL_KM: f64 = 1.0;
 /// turnouts and run-out either side).
 pub const PASSING_EXTRA_KM: f64 = 0.4;
 pub const PARK_RIDE_COST: f64 = 20.0;
+/// A tram stop's park and ride is a smaller lot (about 300 spaces; Anita 2026-11-25, to stop spamming them), so US$10k a game day of upkeep.
+pub const TRAM_PARK_RIDE_COST: f64 = 5.0;
 pub const WAITING_ROOM_COST: f64 = 5.0;
 pub const PARK_RIDE_MIN: f32 = 10.0;
 pub const WAITING_ROOM_WAIT: f32 = 0.8;
@@ -46,8 +52,19 @@ pub fn passage_price(m: f64) -> f64 {
     PASSAGE_BASE + PASSAGE_PER_KM * m / 1000.0
 }
 
-/// A station building (T-2217, `building.rs`): US$2,000 a m² of floor, paid at once, no upkeep.
+/// A station building (T-2217, `building.rs`): US$2,000 a m² of floor, paid at once.
 pub const BUILDING_PER_M2: f64 = 0.002;
+
+/// T-3922 (Anita 2026-11-21, to stop free spamming): the upkeep a game day of everything bought on a station (the
+/// four upgrades, passages, buildings) over its price: 0.1% matched a port's ratio (US$10k a game day on US$10M)
+/// and ground track's (US$35k on US$37.5M a km); Anita raised it to 0.2%. Prices stay real and upkeep is a game day's, so this is the game's
+/// ratio as the player sees it, not a real figure times `ECONOMY`.
+pub const UPKEEP_SHARE: f64 = 0.002;
+
+/// The upkeep a game day, US$M, of upgrades that cost `price` US$M.
+pub fn upkeep(price: f64) -> f64 {
+    price * UPKEEP_SHARE
+}
 
 /// A station building's price, US$M, for `m2` of floor.
 pub fn building_price(m2: f64) -> f64 {
@@ -74,7 +91,7 @@ pub fn price(bit: u8, level: i8, wet: bool, platform: u16, kind: TrackKind) -> f
     match bit {
         TERMINAL => km(TERMINAL_KM),
         PASSING => km(platform as f64 / 1000.0 + PASSING_EXTRA_KM) * if kind.is_hsr() { HSR_COST } else { 1.0 },
-        PARK_RIDE => PARK_RIDE_COST,
+        PARK_RIDE => if kind.is_tram() { TRAM_PARK_RIDE_COST } else { PARK_RIDE_COST },
         WAITING_ROOM => WAITING_ROOM_COST,
         _ => 0.0,
     }

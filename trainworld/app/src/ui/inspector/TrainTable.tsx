@@ -4,33 +4,53 @@
 // over its train's departure on the time scale of the chart below, which scrolls with the table, so a
 // column sits right above where its train's path starts. The times are the profiles the chart draws
 // (as the departures board's check reads them). notes/T-3346.md "Stage 1 as built".
+// T-3817: the wheel zooms the table and chart together; only the columns that fit at the zoom are drawn,
+// every train's bullet is, the drawn ones in front. notes/T-3817.md.
 
 import { signal, type Signal } from "@preact/signals";
-import type { ComponentChildren } from "preact";
+import type { ComponentChildren, VNode } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { clock } from "../../game/clock";
 import { drawnReversed } from "../../game/northUp";
 import { inkOn, legibleOn } from "../../game/palette";
-import { shade as uiShade } from "../../game/ui";
+import { decodeRelated, type RelatedGroup } from "../../game/relatedLines";
+import { display, shade as uiShade } from "../../game/ui";
 import type { LineInput, LineStats } from "../../game/types";
-import { linesById, stationNames, stationsById, world } from "../../game/world";
+import { linesById, linesByNum, stationNames, stationsById, world } from "../../game/world";
 import { t } from "../../i18n";
 import { profileRun } from "../../map/profiles";
 import { live } from "../../map/live";
 import type { NetworkBuffers } from "../../map/network";
 import { queryClock } from "../../workers/clockClient";
+import { useClockQuery } from "../useClockQuery";
 import { Chip, Segmented } from "../widgets";
 import { GUTTER, MareyBody, PAD_R, type Links } from "./MareyChart";
+import type { Shared } from "./mareyShare";
+import { ONLY_TIP, OnlyIcon } from "./stopOnly";
+import { groupLook, groupTable, lineRows, type TtLayout } from "./ttRows";
 
 const DAY = 86400, HOUR = 3600;
 /** a column's width, a row's height and the head's height, px */
 const COL = 27, ROW = 13, MARK_H = 14;
 /** a strip head's letters at most, and the height of each, px */
 const STRIP_MAX = 4, STRIP_CH = 11;
-/** the furthest a column may stand from its train's time, px: so far, its edge still meets it */
-const PUSH = COL;
-/** the time a column's width stands for, s, kept between these */
-const GAP_MIN = 20, GAP_MAX = 1800;
+/** the share of the day's columns the opening zoom draws, at least */
+const OPEN_SHARE = 0.95;
+/** the zoom's limits: the span across the plot, s */
+const SPAN_MIN = 900, SPAN_MAX = DAY;
+/** the wheel: the zoom a notch (100 px of wheel) */
+const NOTCH = 1.25;
+/** the zoom levels' gaps, s: a level draws columns at least this far apart in time; each level keeps
+ * the coarser one's columns and fills the gaps between them, so zooming in only adds columns */
+const GAPS = Array.from({ length: 30 }, (_, j) => 10 * Math.SQRT2 ** j);
+/** how near a bullet's centre the pointer must be to hover it, px */
+const BULLET_HIT = 9;
+/** how much lower a related line's bullet sits, px (Anita, 2026-11-20 pad: "like 2px lower") */
+const REL_DROP = 2;
+/** related bullets behind closer than this to one another are drawn as one, px (a whole day's pile) */
+const REL_THIN = 3;
+/** a column's class for its rank and time: a related line's times are fainter (style.css `.tt-col.rel`) */
+const colClass = (c: Col, now: number) => (c.rank ? " rel" : "") + (c.t < now ? " past" : "");
 /** a cell's value for a train that runs through the station without stopping */
 const PASS = -1;
 /** the time marks' steps, minutes */
@@ -40,7 +60,7 @@ const markText = (h0: number, s: number) => `${(h0 + Math.floor(s / HOUR)) % 24}
 
 const DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("debug");
 
-/** The run of profile `p`. Stage 2 (T-3346) makes this `profileRun`. */
+/** The run of profile `p`. */
 const runOf = (p: number) => profileRun(p);
 
 /** Seconds into a trip at which profile `p` leaves each of its stops at offsets `offs`: as it
@@ -66,32 +86,111 @@ function stopTimes(net: NetworkBuffers, p: number, offs: number[]): Float64Array
 }
 
 /** A line whose trains get columns: its bullet's line (a T-3333 twin shows its parent's), each of
- * its stops' row on the axis line (run 0 order, -1 off it), and whether its run 0 goes the axis's
- * run 1 way. */
-interface Src { line: LineInput; bullet: LineInput; st: LineStats; rowOf: number[]; flipped: boolean }
+ * its stops' row in each direction's table (-1 off it), whether its run 0 goes up the table, its rank (0:
+ * the axis line and its group's; 1: a related line, T-3818) and its lane (looks b and c: its own rows,
+ * whose columns are picked apart from the others'). `fill`: per direction, the rows its trains may run
+ * through without stopping; every row between a train's first and last without it. */
+interface Src { line: LineInput; bullet: LineInput; st: LineStats; rowOf: [number[], number[]]; flipped: boolean; rank: number; lane: number; fill: [Uint8Array, Uint8Array] | null }
 
-/** The columns' lines: the axis line, then each other line by the stations it shares with the
- * axis (two at least, which set its direction), each with its hidden quad twin. */
-function sourcesOf(axis: LineInput, others: readonly LineInput[]): Src[] {
+/** A line related to the table's line (T-3818, T-3846): a line the line panel's related lines draw beside it
+ * (`lineRelated`, kind beside) that passes `isRelated`, its stops' rows on the table's line where both stop, the rows it runs
+ * beside it, and for the chart its stretches from stop to stop. */
+export interface Related { line: LineInput; rowOf: number[]; fill: Uint8Array; stretches: Shared[] }
+
+/** What each line of `groups` has in common with the selected line: the complexes where both stop (a complex
+ * counted once) and whether it runs on the same track anywhere. */
+export function relatedCommon(groups: readonly RelatedGroup[]): Map<number, { stops: Set<number>; track: boolean }> {
+  const out = new Map<number, { stops: Set<number>; track: boolean }>();
+  for (const g of groups) {
+    let c = out.get(g.line);
+    if (!c) out.set(g.line, (c = { stops: new Set(), track: false }));
+    if (g.shared) c.track = true;
+    for (const m of g.meetings) if (m.stopL >= 0 && m.stopO >= 0) c.stops.add(m.complex);
+  }
+  return out;
+}
+
+/** The timetable's rule for a related line (T-3846, Anita 2026-11-20): it runs on the line's track at any point,
+ * or shares at least 3 stops with it and those are at least 40% of either line's `nL`, `nO` stops. */
+export function isRelated(c: { stops: Set<number>; track: boolean } | undefined, nL: number, nO: number): boolean {
+  if (!c) return false;
+  const k = c.stops.size;
+  return c.track || (k >= 3 && (k >= 0.4 * nL || k >= 0.4 * nO));
+}
+
+/** The lines related to `l` (not its own twin or `skip`'s), and `links` with their stretches added
+ * where the chart has no shared track for them, so the chart draws them as it draws other lines. */
+export function useRelated(l: LineInput, st: LineStats, links: Links | null, skip?: ReadonlySet<number>): { links: Links | null; related: Related[] } {
+  const w = world.value!;
+  const groups = useClockQuery({ what: "lineRelated", line: l.num }, [l.num, w.version], (d) => ({ line: l.num, groups: decodeRelated(d) }));
+  const skipKey = skip ? [...skip].join(",") : "";
+  return useMemo(() => {
+    if (!groups || groups.line !== l.num) return { links, related: [] };
+    const byNum = linesByNum(w), byId = linesById(w);
+    const twin = st.twin ? byId.get(st.twin)?.num : undefined;
+    const n = l.stops.length, L0 = st.stopS[0] ?? [];
+    const by = new Map<number, Related>();
+    const common = relatedCommon(groups.groups);
+    for (const g of groups.groups) {
+      if (g.kind !== "beside" || g.line === twin || skip?.has(g.line)) continue;
+      const o = byNum.get(g.line), ost = o && w.lineStats[o.id];
+      // running rail lines only: a planned or stopped line has no timetable
+      if (!o || !ost || ost.bus || o.twinOf || ost.status !== "running") continue;
+      if (!isRelated(common.get(g.line), n, o.stops.length)) continue;
+      let r = by.get(g.line);
+      if (!r) by.set(g.line, (r = { line: o, rowOf: o.stops.map(() => -1), fill: new Uint8Array(n), stretches: [] }));
+      const both = g.meetings.filter((m) => m.stopL >= 0 && m.stopO >= 0 && m.stopL < n && m.stopO < o.stops.length);
+      if (!both.length) continue;
+      for (const m of both) if (r.rowOf[m.stopO] < 0) r.rowOf[m.stopO] = m.stopL;
+      const ls = both.map((m) => m.stopL);
+      for (let i = Math.min(...ls); i <= Math.max(...ls); i++) r.fill[i] = 1;
+      // from stop to stop where both stop, the other line's run 0 offsets onto this line's
+      const O0 = ost.stopS[0] ?? [];
+      const pts = both.map((m) => [O0[m.stopO], L0[m.stopL]]).filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b)).sort((x, y) => x[0] - y[0]);
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [a, c] = pts[i], [b, e] = pts[i + 1];
+        if (b - a < 1) continue;
+        const m = (e - c) / (b - a);
+        r.stretches.push({ a, b, c, m, sg: m < 0 ? -1 : 1 });
+      }
+    }
+    const related = [...by.values()].filter((r) => new Set(r.rowOf.filter((x) => x >= 0)).size >= 2);
+    if (!links) return { links, related };
+    const shared = new Map(links.shared);
+    for (const r of related) {
+      if (shared.has(r.line.num) || !r.stretches.length) continue;
+      shared.set(r.line.num, r.stretches);
+      const tw = w.lineStats[r.line.id]?.twin, tl = tw ? byId.get(tw) : undefined;
+      if (tl && tl.stops.length === r.line.stops.length && !shared.has(tl.num)) shared.set(tl.num, r.stretches);
+    }
+    return { links: { shared, passes: links.passes }, related };
+  }, [groups, links, w.version, skipKey]);
+}
+
+/** The columns' lines: the table's lines (`lay`'s, the axis line first), each with its hidden quad twin, then the
+ * related lines on the axis line's rows. */
+function sourcesOf(lay: TtLayout, lines: readonly LineInput[], related: readonly Related[]): Src[] {
   const w = world.value!;
   const byId = linesById(w);
-  const index = new Map<string, number>();
-  axis.stops.forEach((s, i) => { if (!index.has(s)) index.set(s, i); });
   const out: Src[] = [];
-  const add = (l: LineInput, rowOf: number[], flipped: boolean) => {
+  const add = (l: LineInput, rowOf: [number[], number[]], flipped: boolean, rank: number, lane: number, fill: [Uint8Array, Uint8Array] | null) => {
     const st = w.lineStats[l.id];
     if (!st || st.bus) return;
-    out.push({ line: l, bullet: l, st, rowOf, flipped });
+    out.push({ line: l, bullet: l, st, rowOf, flipped, rank, lane, fill });
     const twin = st.twin ? byId.get(st.twin) : undefined;
     const tst = twin ? w.lineStats[twin.id] : undefined;
-    if (twin && tst && twin.stops.length === l.stops.length) out.push({ line: twin, bullet: l, st: tst, rowOf, flipped });
+    if (twin && tst && twin.stops.length === l.stops.length) out.push({ line: twin, bullet: l, st: tst, rowOf, flipped, rank, lane, fill });
   };
-  add(axis, axis.stops.map((_, i) => i), false);
-  for (const o of others) {
-    const rowOf = o.stops.map((s) => index.get(s) ?? -1);
-    const on = rowOf.filter((r) => r >= 0);
-    if (new Set(on).size < 2) continue;
-    add(o, rowOf, on[on.length - 1] < on[0]);
+  lines.forEach((l, k) => add(l, lay.rowOf[k], lay.flipped[k], 0, lay.lanes ? k : 0, lay.fill[k]));
+  const have = new Set(out.map((s) => s.line.num));
+  // a related line's stops and stretch beside it are counted on the axis line's stops
+  const ax = lay.rowOf[0];
+  for (const r of related) {
+    if (have.has(r.line.num)) continue;
+    const rowOf = [0, 1].map((d) => r.rowOf.map((i) => (i < 0 ? -1 : ax[d][i]))) as [number[], number[]];
+    const fill = [0, 1].map((d) => { const m = new Uint8Array(lay.rows[d].length); r.fill.forEach((v, i) => { if (v && ax[d][i] >= 0) m[ax[d][i]] = 1; }); return m; }) as [Uint8Array, Uint8Array];
+    const on = r.rowOf.filter((x) => x >= 0);
+    add(r.line, rowOf, on[on.length - 1] < on[0], 1, 0, fill);
   }
   return out;
 }
@@ -100,8 +199,12 @@ function sourcesOf(axis: LineInput, others: readonly LineInput[]): Src[] {
 const trainKey = (line: number, p: number, dep: number) => `${line}@${p}@${dep}`;
 
 /** One train's column: its bullet, its time at the first row it has, its cells by row shown (NaN
- * blank, PASS run through). */
-interface Col { bullet: LineInput; t: number; cells: Float64Array; key: string }
+ * blank, PASS run through) from its first row `lo` to its last `hi`, and its source's rank and lane. */
+interface Col { bullet: LineInput; t: number; cells: Float64Array; lo: number; hi: number; key: string; rank: number; lane: number }
+
+/** The trips the table and the chart ask for: from two hours before the day, for trains that set off
+ * then and reach the axis after it starts. One question for both, so the clock worker answers it once. */
+const windowOf = (day0: number) => ({ t0: day0 - 2 * HOUR, t1: day0 + DAY });
 
 /** The day's trains of `srcs` from `day0`, as columns per direction (0 the axis's run 0 way, rows
  * in that order), each sorted by time. */
@@ -109,20 +212,31 @@ function useColumns(srcs: Src[], rows: number, day0: number): [Col[], Col[]] | n
   const w = world.value!;
   const net = live.overlay?.renderer.net ?? null;
   const key = srcs.map((s) => s.line.num).join(",");
-  const [answer, setAnswer] = useState<{ key: string; day0: number; trips: (Float64Array | null)[] } | null>(null);
+  // each line's trips kept by line, so lines added (the related ones, by the toggle) are asked for
+  // alone and the table stays up meanwhile
+  const [answer, setAnswer] = useState<{ day0: number; version: number; trips: Map<number, Float64Array> } | null>(null);
   useEffect(() => {
     let on = true;
-    // from two hours before, for trains that set off then and reach the axis after the day starts
-    void Promise.all(srcs.map((s) => queryClock({ what: "lineTrips", line: s.line.num, t0: day0 - 2 * HOUR, t1: day0 + DAY }))).then((trips) => {
-      if (on && trips.every((d) => d)) setAnswer({ key, day0, trips });
+    const win = windowOf(day0), version = w.version;
+    const have = answer && answer.day0 === day0 && answer.version === version ? answer.trips : null;
+    const need = srcs.filter((s) => !have?.has(s.line.num));
+    if (!need.length) return;
+    void Promise.all(need.map((s) => queryClock({ what: "lineTrips", line: s.line.num, t0: win.t0, t1: win.t1 }))).then((trips) => {
+      // the line's own must all answer; a related line that doesn't is left out
+      if (!on || trips.some((d, i) => !d && need[i].rank === 0)) return;
+      setAnswer((was) => {
+        const m = new Map(was && was.day0 === day0 && was.version === version ? was.trips : []);
+        trips.forEach((d, i) => m.set(need[i].line.num, d ?? new Float64Array(0)));
+        return { day0, version, trips: m };
+      });
     });
     return () => { on = false; };
   }, [key, w.version, day0]);
   return useMemo(() => {
-    if (!answer || answer.key !== key || !net) return null;
+    if (!answer || !net || srcs.some((s) => s.rank === 0 && !answer.trips.has(s.line.num))) return null;
     const out: [Col[], Col[]] = [[], []];
-    srcs.forEach((src, si) => {
-      const d = answer.trips[si];
+    srcs.forEach((src) => {
+      const d = answer.trips.get(src.line.num);
       if (!d) return;
       const n = src.line.stops.length;
       const times = new Map<number, Float64Array>();
@@ -133,69 +247,98 @@ function useColumns(srcs: Src[], rows: number, day0: number): [Col[], Col[]] | n
         let tt = times.get(p);
         if (!tt) times.set(p, (tt = stopTimes(net, p, src.st.stopS[run] ?? [])));
         const dir = (run === 1) !== src.flipped ? 1 : 0;
+        const rowOf = src.rowOf[dir];
         const cells = new Float64Array(rows).fill(NaN);
         let lo = rows, hi = -1;
         for (let k = 0; k < tt.length; k++) {
-          const r = src.rowOf[run === 0 ? k : n - 1 - k];
-          if (r === undefined || r < 0 || !Number.isFinite(tt[k])) continue;
-          const row = dir === 0 ? r : rows - 1 - r;
+          const row = rowOf[run === 0 ? k : n - 1 - k];
+          if (row === undefined || row < 0 || !Number.isFinite(tt[k])) continue;
           if (Number.isFinite(cells[row])) continue;
           cells[row] = dep + tt[k];
           lo = Math.min(lo, row); hi = Math.max(hi, row);
         }
         if (hi < 0) continue;
-        for (let r = lo + 1; r < hi; r++) if (!Number.isFinite(cells[r])) cells[r] = PASS;
+        const fill = src.fill?.[dir];
+        for (let r = lo + 1; r < hi; r++) if (!Number.isFinite(cells[r]) && (!fill || fill[r])) cells[r] = PASS;
         const t0 = cells[lo];
         if (t0 < day0 || t0 >= day0 + DAY) continue;
-        out[dir].push({ bullet: src.bullet, t: t0, cells, key: trainKey(src.line.num, p, dep) });
+        out[dir].push({ bullet: src.bullet, t: t0, cells, lo, hi, key: trainKey(src.line.num, p, dep), rank: src.rank, lane: src.lane });
       }
     });
     for (const cs of out) cs.sort((a, b) => a.t - b.t);
     return out;
-  }, [answer, net, rows]);
+  }, [answer, net, rows, srcs]);
 }
 
-/** How far columns are pushed from their times at `scale`, px: the 95th percentile, since trains
- * leaving within seconds of each other push one a column whatever the scale. */
-function drift(cols: Col[], scale: number): number {
-  let last = -Infinity;
-  const push = cols.map((c) => {
-    const x = c.t * scale;
-    last = Math.max(x, last + COL);
-    return last - x;
-  });
-  return push.sort((a, b) => a - b)[Math.floor(push.length * 0.95)] ?? 0;
-}
-
-/** px per game second: the most compact scale at which columns are pushed no more than their width
- * from their times (but a few), so the busiest hours pack tight and each column still stands over
- * its train. */
-function scaleOf(cols: Col[]): number {
-  let lo = GAP_MIN, hi = GAP_MAX;
-  if (drift(cols, COL / hi) <= PUSH) return COL / hi;
-  for (let i = 0; i < 24; i++) {
-    const g = Math.sqrt(lo * hi);
-    if (drift(cols, COL / g) <= PUSH) lo = g;
-    else hi = g;
-  }
-  return COL / lo;
-}
-
-/** Each column's centre, px from the day's start: at its time, pushed right where it would overlap
- * the one before. */
-function placed(cols: Col[], scale: number, day0: number): Float64Array {
-  const xs = new Float64Array(cols.length);
-  let last = -Infinity;
-  cols.forEach((c, i) => { last = xs[i] = Math.max((c.t - day0) * scale, last + COL); });
-  return xs;
-}
-
-/** First index with xs[i] >= x. */
-function lowerBound(xs: Float64Array, x: number): number {
-  let a = 0, b = xs.length;
-  while (a < b) { const m = (a + b) >> 1; if (xs[m] < x) a = m + 1; else b = m; }
+/** First index with `ts[i] >= x`, for times sorted. */
+function lowerBound(ts: ArrayLike<number>, x: number): number {
+  let a = 0, b = ts.length;
+  while (a < b) { const m = (a + b) >> 1; if (ts[m] < x) a = m + 1; else b = m; }
   return a;
 }
+
+/** Whether time `t` is at least `g` from every time in `ts` (sorted). */
+function clears(ts: number[], t: number, g: number): boolean {
+  const i = lowerBound(ts, t);
+  return (i >= ts.length || ts[i] - t >= g) && (i === 0 || t - ts[i - 1] >= g);
+}
+
+/** The columns drawn at each zoom level (`GAPS`), 1 where drawn: every level keeps the coarser level's
+ * columns and adds, left to right, each that is a level's gap from all it has. Rank by rank: a rank
+ * fills only the gaps the ranks before it leave at that level, and its coarser columns that crowd
+ * them go, so a lower rank never takes a column's place. */
+function pickLevels(cols: Col[]): Uint8Array[] {
+  const n = cols.length;
+  const out = GAPS.map(() => new Uint8Array(n));
+  const ranks = [...new Set(cols.map((c) => c.rank))].sort((a, b) => a - b);
+  for (const r of ranks) {
+    for (let j = GAPS.length - 1; j >= 0; j--) {
+      const m = out[j], up = out[j + 1], g = GAPS[j];
+      const before: number[] = [];
+      for (let i = 0; i < n; i++) if (m[i]) before.push(cols[i].t);
+      if (up) for (let i = 0; i < n; i++) if (up[i] && cols[i].rank === r && clears(before, cols[i].t, g)) m[i] = 1;
+      const fixed: number[] = [];
+      for (let i = 0; i < n; i++) if (m[i]) fixed.push(cols[i].t);
+      let p = 0, last = -Infinity;
+      for (let i = 0; i < n; i++) {
+        const tt = cols[i].t;
+        while (p < fixed.length && fixed[p] <= tt) last = Math.max(last, fixed[p++]);
+        if (m[i] || cols[i].rank !== r) continue;
+        if (tt - last >= g && (p >= fixed.length || fixed[p] - tt >= g)) { m[i] = 1; last = tt; }
+      }
+    }
+  }
+  return out;
+}
+
+/** `pickLevels` lane by lane: columns in rows of their own (looks b and c) never crowd another lane's. */
+function pickLanes(cols: Col[]): Uint8Array[] {
+  const lanes = [...new Set(cols.map((c) => c.lane))];
+  if (lanes.length < 2) return pickLevels(cols);
+  const out = GAPS.map(() => new Uint8Array(cols.length));
+  for (const ln of lanes) {
+    const idx: number[] = [];
+    cols.forEach((c, i) => { if (c.lane === ln) idx.push(i); });
+    pickLevels(idx.map((i) => cols[i])).forEach((m, j) => idx.forEach((i, q) => { if (m[q]) out[j][i] = 1; }));
+  }
+  return out;
+}
+
+/** The opening zoom, px per game second: the coarsest level that draws nearly every column of the line's
+ * own (rank 0; related lines never change it), just past the scale at which its columns stand a column's
+ * width apart. */
+function openingScale(levels: Uint8Array[], cols: Col[]): number {
+  const n = cols.reduce((s, c) => s + (c.rank === 0 ? 1 : 0), 0);
+  for (let j = GAPS.length - 1; j >= 0; j--) {
+    let k = 0;
+    levels[j].forEach((v, i) => { if (v && cols[i].rank === 0) k++; });
+    if (k >= OPEN_SHARE * n) return (COL / GAPS[j]) * 1.001;
+  }
+  return (COL / GAPS[0]) * 1.001;
+}
+
+/** The zoom level for `scale`: the finest whose columns stand a column's width apart. */
+const levelOf = (scale: number) => Math.min(GAPS.length - 1, Math.max(0, GAPS.findIndex((g) => g * scale >= COL)));
 
 /** The width of `ref`'s element's content box, px, kept as it changes. */
 function useClientWidth(ref: { current: HTMLElement | null }): number {
@@ -215,35 +358,54 @@ function useClientWidth(ref: { current: HTMLElement | null }): number {
 const fits = (l: LineInput) => [...l.letter].reduce((s, ch) => s + ((ch.codePointAt(0) ?? 0) >= 0x2e80 ? 12 : 7), 8) <= COL - 2;
 
 /** A column's head: the line's bullet, or where that is too wide its letters down a strip of its
- * colour, as printed timetables head a train with its service's name. */
+ * colour, as printed timetables head a train with its service's name. A thin rim in the page's
+ * colour, so bullets over each other read as many. */
 function Bullet({ l }: { l: LineInput }) {
-  if (fits(l)) return <Chip line={l} size="sm" plain />;
+  if (fits(l)) return <Chip line={l} size="sm" plain rim />;
   return <span class="tt-strip" style={{ "--c": l.colour, "--ct": inkOn(l.colour) }}>{[...l.letter].slice(0, STRIP_MAX).map((ch) => <span>{ch}</span>)}</span>;
 }
 
-/** A train's column of times, its centre `x` px from the day's start. */
-function Column({ c, x, cls, shift, dark }: { c: Col; x: number; cls: string; shift: number; dark: boolean }) {
-  return (
-    <div class={"tt-col" + cls} data-k={c.key} style={{ left: GUTTER + x - COL / 2 + "px", width: COL + "px", "--ink": legibleOn(c.bullet.colour, dark) }}>
-      {Array.from(c.cells, (v) => <span class={v === PASS ? "pass" : undefined}>{v === PASS ? "|" : Number.isFinite(v) ? printed(v, shift) : ""}</span>)}
-    </div>
-  );
+/** A line's letter on its colour, small enough for a row: the line of a band or lane (looks b and c). */
+function Lane({ l }: { l: LineInput }) {
+  return <span class="tt-lane" style={{ "--c": l.colour, "--ct": inkOn(l.colour) }}>{l.letter}</span>;
 }
 
-/** The hovered train, over a veil that fades the rest: its bullet (`part` "head") or its times. One
+/** A train's times down its column from its first row to its last, made once and kept as the column moves with the zoom. */
+function Cells({ c, shift }: { c: Col; shift: number }) {
+  return <>{Array.from(c.cells.subarray(c.lo, c.hi + 1), (v) => <span class={v === PASS ? "pass" : undefined}>{v === PASS ? "|" : Number.isFinite(v) ? printed(v, shift) : ""}</span>)}</>;
+}
+
+/** A train's column of times, its centre `x` px from the table's left; `cells` its `Cells`. It stands the table's
+ * height, its times from its first row; in lanes (looks b and c) only from its first row to its last. */
+function Column({ c, x, cls, cells, dark, lanes }: { c: Col; x: number; cls: string; cells: ComponentChildren; dark: boolean; lanes: boolean }) {
+  const at = lanes ? { top: c.lo * ROW + "px" } : { bottom: 0, paddingTop: c.lo * ROW + "px" };
+  return <div class={"tt-col" + cls} data-k={c.key} style={{ left: x - COL / 2 + "px", ...at, width: COL + "px", "--ink": legibleOn(c.bullet.colour, dark) }}>{cells}</div>;
+}
+
+/** The hovered train, over a veil that fades the rest: its bullet (`part` "head"), or its times with
+ * covers over the drawn columns it lands on (a train not drawn at this zoom shows the same way). One
  * element's change per hover, whatever the number of columns. */
-function Lit({ part, hot, at, cols, xs, shift, dark, now }: {
-  part: "head" | "body"; hot: Signal<string | null>; at: Map<string, number>; cols: Col[]; xs: Float64Array; shift: number; dark: boolean; now: number;
+function Lit({ part, hot, at, cols, drawn, scale, x0, shift, dark, now, lanes }: {
+  part: "head" | "body"; hot: Signal<string | null>; at: Map<string, number>; cols: Col[]; drawn: Uint8Array; scale: number; x0: number; shift: number; dark: boolean; now: number; lanes: boolean;
 }) {
   const i = hot.value === null ? undefined : at.get(hot.value);
   if (i === undefined) return null;
-  const c = cols[i];
+  const c = cols[i], x = x0 + c.t * scale;
+  if (part === "head") {
+    return (
+      <>
+        <div class="tt-veil" />
+        <span class={"tt-bullet on" + (c.rank ? " rel" : "")} style={{ left: x - COL / 2 + "px", width: COL + "px", top: MARK_H + (c.rank ? REL_DROP : 0) + "px" }}><Bullet l={c.bullet} /></span>
+      </>
+    );
+  }
+  const covers: number[] = [];
+  for (const d of [-1, 1]) for (let j = i + d; j >= 0 && j < cols.length && Math.abs(cols[j].t - c.t) * scale < COL; j += d) if (drawn[j] && (!lanes || cols[j].lane === c.lane)) covers.push(j);
   return (
     <>
+      {covers.map((j) => <span class="tt-cover" style={{ left: x0 + cols[j].t * scale - COL / 2 - 1 + "px", width: COL + 2 + "px", ...(lanes ? { top: cols[j].lo * ROW + "px", bottom: "auto", height: (cols[j].hi - cols[j].lo + 1) * ROW + "px" } : {}) }} />)}
       <div class="tt-veil" />
-      {part === "head"
-        ? <span class="tt-bullet on" style={{ left: GUTTER + xs[i] - COL / 2 + "px", width: COL + "px", top: MARK_H + "px" }}><Bullet l={c.bullet} /></span>
-        : <Column c={c} x={xs[i]} cls={" on" + (c.t < now ? " past" : "")} shift={shift} dark={dark} />}
+      <Column c={c} x={x} cls={" on" + colClass(c, now)} cells={<Cells c={c} shift={shift} />} dark={dark} lanes={lanes} />
     </>
   );
 }
@@ -259,10 +421,14 @@ function Chart({ hot, ...rest }: { hot: Signal<string | null> } & Omit<Parameter
   return <MareyBody {...rest} hot={hot.value} onHot={(k) => { hot.value = k; }} />;
 }
 
-/** The timetable of `axis` (its stops as rows) with `others`' trains where they run on its
- * stations, and the chart of `axis` under it. `tools` sit at the end of its direction choice. */
-export function TrainTable({ axis, st, others = [], links, group, plotH, tools }: {
-  axis: LineInput; st: LineStats; others?: readonly LineInput[]; links: Links | null; group?: ReadonlySet<number>; plotH: number; tools?: ComponentChildren;
+/** The element's CSS zoom (the panels are zoomed by the UI scale): pointer offsets are divided by it. */
+const zoomOf = (el: HTMLElement) => (el as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom ?? 1;
+
+/** The timetable of `axis` (its stops as rows), or with `others` (a group's, T-4276) every station of theirs too
+ * laid out by `groupLook`; `related`'s trains behind on the axis line's rows while other lines are shown
+ * (T-3818), and the chart of `axis` under it. `tools` sit at the end of its direction choice. */
+export function TrainTable({ axis, st, others = [], related = [], links, group, plotH, tools }: {
+  axis: LineInput; st: LineStats; others?: readonly LineInput[]; related?: readonly Related[]; links: Links | null; group?: ReadonlySet<number>; plotH: number; tools?: ComponentChildren;
 }) {
   const w = world.value!;
   const names = stationNames(w), byId = stationsById(w);
@@ -273,30 +439,51 @@ export function TrainTable({ axis, st, others = [], links, group, plotH, tools }
   // from the hour before this one, a day on: what is coming, with the last hour for context
   const day0 = Math.floor((now + shift) / HOUR) * HOUR - shift - HOUR;
   const otherKey = others.map((o) => o.num).join(",");
-  const srcs = useMemo(() => sourcesOf(axis, others), [axis.num, otherKey, w.version]);
-  const both = useColumns(srcs, n, day0);
+  const rel = display.value.chartOtherLines ? related : [];
+  const relKey = rel.map((r) => r.line.num).join(",");
+  const look = groupLook.value;
+  const lay = useMemo(() => (others.length ? groupTable(w, [axis, ...others], look) : lineRows(axis)), [axis.num, otherKey, look, w.version]);
+  const lanes = lay.lanes;
+  const srcs = useMemo(() => sourcesOf(lay, [axis, ...others], rel), [lay, relKey]);
+  const both = useColumns(srcs, lay.rows[0].length, day0);
   // the chart's top-to-bottom way first, so the rows read in its order
   const down = drawnReversed(byId.get(axis.stops[0]), byId.get(axis.stops[n - 1]), !!st.loop) ? 1 : 0;
   const [pick, setPick] = useState<number | null>(null);
   const dir = pick ?? down;
   const cols = both?.[dir] ?? [];
-  const scale = useMemo(() => scaleOf(cols), [cols]);
-  const xs = useMemo(() => placed(cols, scale, day0), [cols, scale, day0]);
+  const times = useMemo(() => Float64Array.from(cols, (c) => c.t), [cols]);
+  const levels = useMemo(() => pickLanes(cols), [cols]);
+  const opening = useMemo(() => openingScale(levels, cols), [levels]);
+
+  const scroller = useRef<HTMLDivElement>(null);
+  const vw = useClientWidth(scroller);
+  const plotW = Math.max(0, vw - GUTTER);
+  // the zoom the player chose, kept while the line is the same; the opening zoom until then
+  const [chosen, setChosen] = useState<{ for: string; scale: number } | null>(null);
+  const lineKey = `${axis.num}:${otherKey}`;
+  const lo = plotW > 0 ? plotW / SPAN_MAX : 0, hi = plotW > 0 ? plotW / SPAN_MIN : Infinity;
+  // opening no closer than an hour across: trains leaving seconds apart (a quad twin's) never all fit
+  const scale = Math.min(hi, Math.max(lo, chosen?.for === lineKey ? chosen.scale : (plotW > 0 ? Math.min(opening, plotW / HOUR) : opening)));
+  const level = levelOf(scale);
+  const drawn = levels[level] ?? new Uint8Array(0);
   // the train under the pointer, here or on the chart: read only by the parts that draw it, so a
   // hover redraws neither the table nor the chart's trains
   const hot = useMemo(() => signal<string | null>(null), []);
   const colAt = useMemo(() => new Map(cols.map((c, i) => [c.key, i])), [cols]);
+  const drag = useRef<{ id: number; x: number; y: number; sl: number; st: number; moved: boolean } | null>(null);
   const onOver = (e: PointerEvent) => {
-    const k = (e.target as Element).closest?.("[data-k]")?.getAttribute("data-k") ?? null;
-    if (hot.value !== k) hot.value = k;
+    if (drag.current?.moved) return;
+    const k = (e.target as Element).closest?.(".tt-body [data-k]")?.getAttribute("data-k") ?? null;
+    if (k !== null || !(e.target as Element).closest?.(".tt-head")) { if (hot.value !== k) hot.value = k; }
   };
   const onOut = () => { hot.value = null; };
-  if (DEBUG) (window as unknown as { __tt?: unknown }).__tt = { cols: cols.length, hourPx: scale * HOUR, drift: drift(cols, scale), h0: ((Math.round((day0 + shift) / HOUR) % 24) + 24) % 24 };
-  const width = Math.max(DAY * scale, cols.length ? xs[xs.length - 1] + COL : 0) + COL;
+  const width = DAY * scale + COL;
+  /** The table's scroll that puts time `t` at the view's left edge at scale `s`, px. */
+  const xFor = (t: number, s: number) => Math.max(0, Math.min(GUTTER + DAY * s + COL - vw, (t - day0) * s));
 
-  const scroller = useRef<HTMLDivElement>(null);
-  const vw = useClientWidth(scroller);
   const [left, setLeft] = useState(0);
+  // the scroll last set here, so the table's scroll is set without being read back
+  const setX = useRef(-1);
   const frame = useRef(0);
   // the time at the view's left edge, kept as the table's start or scale moves under it
   const leftT = useRef(0);
@@ -304,10 +491,13 @@ export function TrainTable({ axis, st, others = [], links, group, plotH, tools }
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       const x = scroller.current?.scrollLeft ?? 0;
-      leftT.current = day0 + x / scale;
+      leftT.current = day0 + x / scaleRef.current;
+      setX.current = x;
       setLeft(x);
     });
   };
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
   // a new line or direction: the time now a quarter of the way in
   const placedFor = useRef("");
   useLayoutEffect(() => {
@@ -315,66 +505,220 @@ export function TrainTable({ axis, st, others = [], links, group, plotH, tools }
     if (!el || !both || !vw) return;
     if (placedFor.current !== k) {
       placedFor.current = k;
-      leftT.current = now - (0.25 * (vw - GUTTER)) / scale;
+      leftT.current = now - (0.25 * plotW) / scale;
     }
-    const x = Math.max(0, (leftT.current - day0) * scale);
-    if (Math.abs(el.scrollLeft - x) > 1) el.scrollLeft = x;
-    setLeft(el.scrollLeft);
+    const x = xFor(leftT.current, scale);
+    if (Math.abs(setX.current - x) > 0.5) { el.scrollLeft = x; setX.current = x; }
+    if (Math.abs(left - x) > 0.5) setLeft(x);
+    // a zoom step's work on the page, from the wheel's frame to the table laid out (with ?debug)
+    if (DEBUG && zoomT.current) { void el.offsetWidth; ((window as unknown as { __zoomMs?: number[] }).__zoomMs ??= []).push(performance.now() - zoomT.current); zoomT.current = 0; }
   }, [both, dir, vw, scale, day0]);
 
-  const rowNames = Array.from({ length: n }, (_, i) => names.get(axis.stops[dir === 0 ? i : n - 1 - i]) ?? "");
+  // the wheel zooms about the pointer, one step a frame however many events come
+  const wheel = useRef<{ f: number; cx: number; raf: number } | null>(null);
+  const zoomT = useRef(0);
+  const zoomAt = (f: number, cx: number) => {
+    const el = scroller.current;
+    if (!el) return;
+    const s0 = scaleRef.current, s1 = Math.min(hi, Math.max(lo, s0 * f));
+    if (s1 === s0) return;
+    if (DEBUG) zoomT.current = performance.now();
+    const tAt = day0 + (setX.current + cx - GUTTER) / s0;
+    leftT.current = tAt - (cx - GUTTER) / s1;
+    // the scale and the scroll it brings in one render, so a zoom frame lays the page out once
+    setChosen({ for: lineKey, scale: s1 });
+    setLeft(xFor(leftT.current, s1));
+  };
+  // wheel and pinch both come here: factors multiply, one zoom a frame
+  const zoomStep = (f: number, cx: number) => {
+    const p = wheel.current ?? (wheel.current = { f: 1, cx, raf: 0 });
+    p.f *= f;
+    p.cx = cx;
+    if (!p.raf) p.raf = requestAnimationFrame(() => { const q = wheel.current!; wheel.current = null; zoomAt(q.f, Math.max(GUTTER, q.cx)); });
+  };
+  const onWheel = (e: WheelEvent) => {
+    const el = scroller.current;
+    if (!el) return;
+    const z = zoomOf(el), r = el.getBoundingClientRect(), cx = (e.clientX - r.left) / z;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1;
+    const dx = e.deltaX * unit, dy = e.deltaY * unit;
+    // over the station names the wheel scrolls the rows, as it does any list
+    if (e.currentTarget === el && cx < GUTTER && !e.shiftKey) return;
+    e.preventDefault();
+    if (e.shiftKey || Math.abs(dx) > Math.abs(dy)) { el.scrollLeft += e.shiftKey ? dx || dy : dx; return; }
+    if (!dy) return;
+    zoomStep(NOTCH ** (-dy / 100), cx);
+  };
+  useEffect(() => () => { if (wheel.current) cancelAnimationFrame(wheel.current.raf); }, []);
+  // a press and drag moves the table and chart, sideways and down its rows (touch scrolls natively)
+  const onDown = (e: PointerEvent) => {
+    const el = scroller.current;
+    if (!el || e.button !== 0 || e.pointerType === "touch") return;
+    // a press on the table's own scrollbars scrolls natively
+    if (e.target === el && (e.offsetX >= el.clientWidth || e.offsetY >= el.clientHeight)) return;
+    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: el.scrollLeft, st: el.scrollTop, moved: false };
+  };
+  const onMove = (e: PointerEvent) => {
+    const d = drag.current, el = scroller.current;
+    if (!d || !el || d.id !== e.pointerId) return;
+    // released where this element did not hear it
+    if (!(e.buttons & 1)) { drag.current = null; el.classList.remove("dragging"); return; }
+    const z = zoomOf(el), dx = (e.clientX - d.x) / z, dy = (e.clientY - d.y) / z;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;
+    if (!d.moved) {
+      d.moved = true;
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      el.classList.add("dragging");
+      hot.value = null;
+    }
+    el.scrollLeft = d.sl - dx;
+    el.scrollTop = d.st - dy;
+  };
+  const onUp = (e: PointerEvent) => {
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
+    drag.current = null;
+    scroller.current?.classList.remove("dragging");
+  };
+  // two fingers zoom about their midpoint by the change in their distance, through the wheel's step; one
+  // finger scrolls natively (the CSS touch-action keeps the page itself from zooming)
+  const pinch = useRef(0);
+  const span = (e: TouchEvent) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+  const onTouchStart = (e: TouchEvent) => { pinch.current = e.touches.length === 2 ? span(e) : 0; };
+  const onTouchMove = (e: TouchEvent) => {
+    const el = scroller.current;
+    if (!el || e.touches.length !== 2) return;
+    if (e.cancelable) e.preventDefault();
+    const d = span(e), prev = pinch.current;
+    pinch.current = d;
+    if (!prev || !d) return;
+    const z = zoomOf(el), r = el.getBoundingClientRect();
+    const cx = ((e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left) / z;
+    zoomStep(d / prev, cx);
+  };
+  const onTouchEnd = (e: TouchEvent) => { pinch.current = e.touches.length === 2 ? span(e) : 0; };
+  const grab = { onPointerDown: onDown, onPointerMove: onMove, onPointerUp: onUp, onPointerCancel: onUp, onWheel, onTouchStart, onTouchMove, onTouchEnd, onTouchCancel: onTouchEnd };
+  // the bullet nearest the pointer in the head row, so one under others is reached too
+  const onHeadMove = (e: PointerEvent) => {
+    const el = scroller.current;
+    if (!el || drag.current?.moved) return;
+    const z = zoomOf(el), r = el.getBoundingClientRect();
+    const cx = (e.clientX - r.left) / z, cy = (e.clientY - r.top) / z;
+    let k: string | null = null, tip = "";
+    if (cx >= GUTTER && cy >= MARK_H && cols.length) {
+      const tt = day0 + (el.scrollLeft + cx - GUTTER) / scale;
+      // the nearest centre, a related line's counted REL_DROP px further, so the line's own win a tie
+      let best = Infinity, j = -1;
+      for (let i = lowerBound(times, tt - BULLET_HIT / scale); i < cols.length && (times[i] - tt) * scale <= BULLET_HIT; i++) {
+        const d = Math.abs(times[i] - tt) * scale + (cols[i].rank ? REL_DROP : 0);
+        if (d < best) { best = d; j = i; }
+      }
+      if (j >= 0) {
+        k = cols[j].key;
+        // another line's bullet names its line where the bullet's letters don't already
+        const b = cols[j].bullet;
+        if (b.num !== axis.num && b.name !== b.letter) tip = b.name;
+      }
+    }
+    const head = e.currentTarget as HTMLElement;
+    if ((head.getAttribute("data-tip") ?? "") !== tip) head.setAttribute("data-tip", tip);
+    if (hot.value !== k) hot.value = k;
+  };
+
+  // only the columns near the view are drawn, and of them only the zoom level's
+  const a = lowerBound(times, day0 + (left - plotW / 2 - COL) / scale), b = lowerBound(times, day0 + (left + 1.5 * plotW + COL) / scale);
+  const shown: number[] = [];
+  for (let i = a; i < b; i++) if (drawn[i]) shown.push(i);
+  // a column's times and a line's bullet are made once and kept, so a zoom or a scroll moves their
+  // boxes and renders none of what is in them
+  const cellsMade = useMemo(() => new Map<string, VNode>(), [cols, shift]);
+  const cellsOf = (c: Col) => {
+    let v = cellsMade.get(c.key);
+    if (!v) cellsMade.set(c.key, (v = <Cells c={c} shift={shift} />));
+    return v;
+  };
+  const bulletsMade = useMemo(() => new Map<number, VNode>(), [cols]);
+  const bulletOf = (l: LineInput) => {
+    let v = bulletsMade.get(l.num);
+    if (!v) bulletsMade.set(l.num, (v = <Bullet l={l} />));
+    return v;
+  };
+  // px from the table's left of game second 0
+  const x0 = GUTTER - day0 * scale;
+  const bullet = (c: Col, cls: string) => <span key={c.key} class={"tt-bullet" + cls + (c.rank ? " rel" : "")} style={{ left: x0 + c.t * scale - COL / 2 + "px", width: COL + "px", top: MARK_H + (c.rank ? REL_DROP : 0) + "px" }}>{bulletOf(c.bullet)}</span>;
+  // back to front: related lines' bullets behind the line's own, the drawn columns' in front of both
+  const backs: VNode[] = [], fronts: VNode[] = [];
+  // looks b and c head no column: each line's rows name it
+  for (const rank of lanes ? [] : [1, 0]) {
+    // related bullets behind: one per REL_THIN px of the day (by the day's px, so a pan never changes which)
+    let last = -Infinity;
+    for (let i = a; i < b; i++) {
+      if ((cols[i].rank ? 1 : 0) !== rank) continue;
+      const bin = Math.floor((cols[i].t * scale) / REL_THIN);
+      if (rank && bin === last) continue;
+      last = bin;
+      backs.push(bullet(cols[i], " back"));
+    }
+    for (const i of shown) if ((cols[i].rank ? 1 : 0) === rank) fronts.push(bullet(cols[i], ""));
+  }
+  if (DEBUG) (window as unknown as { __tt?: unknown }).__tt = { cols: cols.length, rel: cols.reduce((s, c) => s + (c.rank ? 1 : 0), 0), relDrawn: shown.reduce((s, i) => s + (cols[i].rank ? 1 : 0), 0), hourPx: scale * HOUR, level, drawn: drawn.reduce((s, v) => s + v, 0), shown: shown.length, h0: ((Math.round((day0 + shift) / HOUR) % 24) + 24) % 24 };
+
+  const ls = [axis, ...others];
+  const rowsNow = lay.rows[dir];
+  // T-4013: a stop the line's riders only board or only get off at carries its mark (a merged table's, the axis line's)
+  const rowNames = rowsNow.map((r) => {
+    const l = r.lane >= 0 ? ls[r.lane] : axis;
+    if (r.station === null) return <span class="ln band"><Lane l={l} />{l.name !== l.letter && <span class="nm">{l.name}</span>}</span>;
+    const only = w.lineStats[l.id]?.stopOnly?.[r.station];
+    const mark = only && <span class="stop-only" data-tip={t(ONLY_TIP[only])}><OnlyIcon kind={only} /></span>;
+    if (!lanes || look !== "c") return <span>{names.get(r.station) ?? ""}{mark}</span>;
+    return <span class="ln"><span class="nm">{r.first ? names.get(r.station) ?? "" : ""}</span>{mark}<Lane l={l} /></span>;
+  });
+  // a rule between bands (b) or stations (c, fainter); a merged table's every 5 rows (its background)
+  const rules = lanes ? rowsNow.flatMap((r, j) => (j && r.first ? [{ y: j * ROW - 1, faint: r.station !== null }] : [])) : [];
   const label = (d: number) => st.loop
     ? t("schedulePanel.via", { station: names.get(axis.stops[d === 0 ? 1 : n - 2]) ?? "" })
     : t("schedulePanel.to", { station: names.get(axis.stops[d === 0 ? n - 1 : 0]) ?? "" });
-  // only the columns near the view are drawn
-  const plotW = Math.max(0, vw - GUTTER);
-  const a = lowerBound(xs, left - plotW - COL), b = lowerBound(xs, left + 2 * plotW + COL);
-  const shown = cols.slice(a, b);
   // time marks from the day's start, as far apart as a label needs
   const h0 = (((Math.round((day0 + shift) / HOUR)) % 24) + 24) % 24;
   const step = (MARK_MIN.find((m) => m * 60 * scale >= 52) ?? 240) * 60;
   const marks: number[] = [];
   for (let s = Math.ceil(Math.max(0, left / scale - step) / step) * step; s <= DAY && s * scale < left + plotW + 60; s += step) marks.push(s);
-  const onWheel = (e: WheelEvent) => {
-    const el = scroller.current, d = e.deltaX || e.deltaY;
-    if (!el || !d) return;
-    e.preventDefault();
-    el.scrollLeft += d;
-  };
-  const rowsH = n * ROW;
+  const rowsH = rowsNow.length * ROW;
   const tallest = Math.max(1, ...srcs.map((s) => (fits(s.bullet) ? 1 : Math.min(STRIP_MAX, [...s.bullet.letter].length))));
-  const HEAD = MARK_H + (tallest > 1 ? tallest * STRIP_CH + 6 : 20);
+  const HEAD = lanes ? MARK_H + 4 : MARK_H + (tallest > 1 ? tallest * STRIP_CH + 6 : 20) + (srcs.some((s) => s.rank) ? REL_DROP : 0);
+  const win = useMemo(() => windowOf(day0), [day0]);
   return (
     <div class="tt">
       <div class="sp-tabs">
         <Segmented<number> options={[[down, label(down)], [1 - down, label(1 - down)]]} value={dir} onChange={setPick} />
         {tools}
       </div>
-      <div class="tt-scroll" ref={scroller} onScroll={onScroll} style={{ marginRight: PAD_R + "px", maxHeight: `min(${rowsH + HEAD + 14}px, 44vh)` }}>
+      <div class="tt-scroll" ref={scroller} onScroll={onScroll} {...grab} style={{ marginRight: PAD_R + "px", maxHeight: `min(${rowsH + HEAD + 14}px, 44vh)` }}>
         <div class="tt-inner" style={{ width: GUTTER + width + "px", height: HEAD + rowsH + "px" }} onPointerOver={onOver} onPointerLeave={onOut}>
-          <div class="tt-head" style={{ height: HEAD + "px" }}>
+          <div class="tt-head" style={{ height: HEAD + "px" }} data-tip="" onPointerMove={lanes ? undefined : onHeadMove}>
             <div class="tt-corner" style={{ width: GUTTER + "px" }} />
             {marks.map((s) => (
               <span class={"tt-hour" + (s % HOUR ? "" : " full")} style={{ left: GUTTER + s * scale + "px" }}>{markText(h0, s)}</span>
             ))}
-            {shown.map((c, i) => (
-              <span class="tt-bullet" data-k={c.key} style={{ left: GUTTER + xs[a + i] - COL / 2 + "px", width: COL + "px", top: MARK_H + "px" }}><Bullet l={c.bullet} /></span>
-            ))}
-            <Lit part="head" hot={hot} at={colAt} cols={cols} xs={xs} shift={shift} dark={dark} now={now} />
+            {backs}
+            {fronts}
+            {!lanes && <Lit part="head" hot={hot} at={colAt} cols={cols} drawn={drawn} scale={scale} x0={x0} shift={shift} dark={dark} now={now} lanes={lanes} />}
           </div>
-          <div class="tt-body" style={{ height: rowsH + "px", "--row": ROW + "px" }}>
-            <div class="tt-names" style={{ width: GUTTER + "px" }}>{rowNames.map((s) => <span>{s}</span>)}</div>
+          <div class={"tt-body" + (lanes ? " lanes" : "")} style={{ height: rowsH + "px", "--row": ROW + "px" }}>
+            <div class="tt-names" style={{ width: GUTTER + "px" }}>{rowNames}</div>
+            {rules.map((r) => <span class={"tt-rule" + (r.faint ? " faint" : "")} style={{ top: r.y + "px" }} />)}
             <span class="tt-now" style={{ left: GUTTER + (now - day0) * scale + "px" }} />
             {marks.map((s) => <span class={"tt-hour-rule" + (s % HOUR ? "" : " full")} style={{ left: GUTTER + s * scale + "px" }} />)}
-            {shown.map((c, i) => <Column c={c} x={xs[a + i]} cls={c.t < now ? " past" : ""} shift={shift} dark={dark} />)}
-            <Lit part="body" hot={hot} at={colAt} cols={cols} xs={xs} shift={shift} dark={dark} now={now} />
+            {shown.map((i) => <Column key={cols[i].key} c={cols[i]} x={x0 + cols[i].t * scale} cls={colClass(cols[i], now)} cells={cellsOf(cols[i])} dark={dark} lanes={lanes} />)}
+            <Lit part="body" hot={hot} at={colAt} cols={cols} drawn={drawn} scale={scale} x0={x0} shift={shift} dark={dark} now={now} lanes={lanes} />
           </div>
         </div>
       </div>
-      <div class="tt-chart" onWheel={onWheel}>
+      <div class="tt-chart" {...grab}>
         {vw > 0 && scale > 0 && (
           <Chart hot={hot} key={axis.num} l={axis} st={st} links={links} width={vw + PAD_R} plotH={plotH} group={group} dir={dir}
-            view={{ t0: day0 + left / scale, span: plotW / scale }} />
+            win={win} view={{ t0: day0 + left / scale, k: scale }} />
         )}
       </div>
     </div>

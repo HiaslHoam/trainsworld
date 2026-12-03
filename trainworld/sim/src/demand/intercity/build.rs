@@ -83,12 +83,13 @@ pub(super) fn compose(c: ComposeIn) -> Result<Built, String> {
 }
 
 pub(super) fn build(b: Built) -> Result<Market, String> {
-    build_for(b, None, None)
+    build_for(b, None, None, None)
 }
 /// `build`, with the near totals added up only for pairs of places with an end in `near_for`
 /// (indexed by place), and only those places' commutes (T-929: the rows of those places alone).
-/// `reuse`: the corridors' figures of an earlier composition of the same world with rows.
-pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Corridors>>) -> Result<Market, String> {
+/// `reuse`: the corridors' figures of an earlier composition of the same world with rows; else `file`'s
+/// (T-4199: the market's corridor file) where its samples agree.
+pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Corridors>>, file: Option<&CorridorFile>) -> Result<Market, String> {
     let Built { mut zones, rule, out, places: np, rows, world, closed, legacy_commutes, drives, attractions } = b;
     let out_frame = match &out {
         Some(f) => Some(make_frame(f)?),
@@ -154,6 +155,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
     let mut site_mult: Vec<(f64, f64)> = vec![];
     let mut pack_first_zone: Vec<usize> = vec![0; np];
     let mut pack_first_site: Vec<usize> = vec![0; np];
+    let (mut site_land, mut land_codes, mut land_code): (Vec<(u32, u32)>, Vec<i64>, HashMap<i64, u32>) = (vec![], vec![], HashMap::new());
     // sites are laid out group by group, so one group's are contiguous
     let mut order: Vec<usize> = (0..zones.len()).collect();
     let frame_of = |z: &ZoneIn| -> Result<Option<Frame>, String> {
@@ -202,7 +204,8 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         pack_first_site[place] = cell_zone.len();
         let f = frames[zi_];
         for k in 0..nz {
-            mz.push(Zone { x: 0., y: 0., u: [0.; 3], pop: 0., w_attr: 0., jobs: 0., g: 0., t: 0., a: 0., ta: 0., place, park: 0., gid: places[place].off + k as u32, dep: 0., tour: 0. });
+            let land = zin.zone_land.get(k).map_or(MAIN_LAND, |&l| if l == MAIN_LAND || l >= 0 { l } else { place_land(place, l) });
+            mz.push(Zone { x: 0., y: 0., u: [0.; 3], pop: 0., w_attr: 0., jobs: 0., g: 0., t: 0., a: 0., ta: 0., place, park: 0., gid: places[place].off + k as u32, dep: 0., tour: 0., land });
         }
         let s_inc = zin.inc.min(1.).powf(rule.eps);
         let total_pop: f64 = zin.sites.pop.iter().sum();
@@ -212,6 +215,19 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         let k_attr = if closed || total_attr <= 0. { 1. } else { total_pop / total_attr * s_inc };
         let mut park_w = vec![0f64; nz];
         let mut park = vec![0f64; nz];
+        // T-2216: the lands of the sites off their pack's main part
+        for (si, &l) in zin.site_land.iter().enumerate() {
+            if l == MAIN_LAND {
+                continue;
+            }
+            let l = if l >= 0 { l } else { place_land(place, l) };
+            let n = land_codes.len() as u32;
+            let k = *land_code.entry(l).or_insert(n);
+            if k == n {
+                land_codes.push(l);
+            }
+            site_land.push(((cell_zone.len() + si) as u32, k));
+        }
         for si in 0..zin.sites.len() {
             let (x, y, pop, jobs, z) = zin.sites.at(si);
             if !x.is_finite() || !y.is_finite() || pop < 0. || jobs < 0. || z as usize >= nz {
@@ -458,7 +474,12 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         rules.out.extend(rules.open.iter().map(|&j| pair_rule(&places, &countries, &rule, ground, &mp, &drives, i, j)));
     }
     let grouped = places.iter().any(|p| p.groups().iter().any(|g| g.1 != 1.));
+    site_land.sort_unstable();
+    site_land.shrink_to_fit();
     let mut m = Market {
+        apart: Default::default(),
+        site_land,
+        land_codes,
         grouped,
         rule,
         ground,
@@ -485,7 +506,7 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
         e_home: (vec![], vec![]),
         e_act: (vec![], vec![]),
         e_base: vec![],
-        cw: Rc::new(Corridors { id: 0, has_trips: vec![], trips: vec![], commute: vec![], commuters: 0., leaving_by: vec![], daily: 0., leaving: 0., place_pairs: 0, rows: Default::default(), rank: Default::default() }),
+        cw: Rc::new(Corridors { id: 0, table: Default::default(), book: None, prep: Default::default(), commute: vec![], commuters: 0., leaving_by: vec![], daily: 0., leaving: 0., place_pairs: 0, rows: Default::default() }),
     };
     for (c, z) in m.zones.iter().enumerate() {
         m.comp_of_gid[z.gid as usize] = c as u32;
@@ -566,7 +587,9 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
             }
         }
     }
-    m.everyday = by_kind.into_iter().map(|((h, a, kind), (n, w))| EPair { h, a, kind, trips: n as f32, walk: (w / n.max(1e-12)) as f32 }).collect();
+    // T-2216: no one walks between two landmasses, or between two zones' lands (an activity zone
+    // not open here on its place's)
+    m.everyday = by_kind.into_iter().map(|((h, a, kind), (n, w))| EPair { h, a, kind, trips: n as f32, walk: if m.everyday_apart(h, a) { 0. } else { (w / n.max(1e-12)) as f32 } }).collect();
     let csr = |key: &dyn Fn(&(u32, u32, f32)) -> Option<u32>, n: usize, list: &[(u32, u32, f32)]| {
         let mut off = vec![0u32; n + 1];
         for c in list {
@@ -624,7 +647,10 @@ pub(super) fn build_for(b: Built, near_for: Option<&[bool]>, reuse: Option<Rc<Co
     // ---- the corridors' figures: with rows the same for every composition, so kept (T-1204)
     m.cw = match reuse {
         Some(c) if from_rows => c,
-        _ => Rc::new(m.corridors_of(from_rows.then_some(&commute_rows[..]))),
+        _ => match file.filter(|_| from_rows).and_then(|f| m.corridors_from(f, &commute_rows)) {
+            Some(c) => Rc::new(c),
+            None => Rc::new(m.corridors_of(from_rows.then_some(&commute_rows[..]))),
+        },
     };
     // ---- each 600 m square's site
     let site_key = SiteKeys::of((0..m.n_sites()).map(|s| m.site_key_of(s)));
@@ -642,18 +668,21 @@ pub struct MarketPacks {
     /// the others (with rows they depend on the places alone)
     pub(super) corridors: RefCell<Option<Rc<Corridors>>>,
     pub(super) drives: Rc<Drives>,
+    /// T-4199: the market's corridor file, and the keys it is checked against
+    pub(super) held: FileHeld,
 }
 #[wasm_bindgen]
 impl MarketPacks {
     /// `world`: the registry's market frame, rule, place count and rows.
     #[wasm_bindgen(constructor)]
     pub fn new(world: &str) -> Result<MarketPacks, String> {
+        let key = world_key(world);
         let world: WorldIn = serde_json::from_str(world).map_err(|e| e.to_string())?;
         if !world.rule.ok() {
             return Err("invalid market rule".into());
         }
         make_frame(&world.frame)?;
-        Ok(MarketPacks { world, zones: BTreeMap::new(), corridors: RefCell::new(None), drives: Rc::default() })
+        Ok(MarketPacks { world, zones: BTreeMap::new(), corridors: RefCell::new(None), drives: Rc::default(), held: FileHeld { world: key, ..FileHeld::default() } })
     }
     /// T-279: the routed drives between places (`market-drives.bin`, pipeline/market_drives.py),
     /// for the compositions after; the pairs placed. Without them every drive is the rule's.
@@ -663,6 +692,7 @@ impl MarketPacks {
         let d = Drives::decode(bytes, &place_of, self.world.places)?;
         let n = d.len() as u32;
         self.drives = Rc::new(d);
+        self.held.drives = hash64(bytes);
         Ok(n)
     }
     /// Add (or replace) a place's pack; its place.
@@ -682,8 +712,7 @@ impl MarketPacks {
         self.zones.keys().map(|&p| p as u32).collect()
     }
     /// T-1174: drop the corridors kept from the first composition, so the next composition works
-    /// them out from the packs held now, as a worker that opened them all at once does (they differ
-    /// with the packs open at the first composition: T-1354).
+    /// them out again (with rows they are the same whatever packs are held: T-1354).
     pub fn forget_corridors(&self) {
         *self.corridors.borrow_mut() = None;
     }
@@ -692,7 +721,16 @@ impl MarketPacks {
         let w = self.world.clone();
         let rows = w.rows.is_some();
         let b = Built { zones: self.zones.values().cloned().collect(), rule: w.rule, out: Some(w.frame), places: w.places, rows: w.rows, world: true, closed: false, legacy_commutes: vec![], drives: self.drives.clone(), attractions: w.attractions };
-        let m = build_for(b, None, self.corridors.borrow().clone())?;
+        let reuse = self.corridors.borrow().clone();
+        let file = if reuse.is_none() && rows { self.held.usable(true) } else { None };
+        let m = build_for(b, None, reuse, file.as_deref())?;
+        if file.is_some() {
+            if m.cw.book.is_some() {
+                self.held.state.set(FILE_USED);
+            } else {
+                self.held.refuse(FILE_DIFFERS);
+            }
+        }
         if rows {
             *self.corridors.borrow_mut() = Some(m.cw.clone());
         }
@@ -727,7 +765,7 @@ pub fn world_rows_for(header: &str, only: Option<&[bool]>) -> Result<Vec<Row>, S
     if only.is_some_and(|f| f.len() != b.places) {
         return Err("rows wanted for a place list of another length".into());
     }
-    let m = build_for(b, only, None)?;
+    let m = build_for(b, only, None, None)?;
     if m.from_rows {
         return Err("the composition carries rows already".into());
     }

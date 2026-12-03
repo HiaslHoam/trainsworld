@@ -5,8 +5,9 @@
 import type { ComponentChildren } from "preact";
 import { clock, DEMAND_CAP, REAL4_SPEED, REAL_SPEED, SLIDER_STOPS, SPEEDS } from "../game/clock";
 import { activeCity, cityById, viewedZone } from "../game/cities";
-import { demandAskTurn, demandView, modeRides, modeSplit, viewRecomputing, viewUpdating } from "../game/demand";
-import { RIDES_PER_PERSON, smallPct, WORLD_PEOPLE, WORLD_RIDES, worldTotals, worldView } from "../game/worldTotals";
+import { cityDemandViews, demandAskTurn, demandView, modeRides, modeSplit, viewRecomputing, viewUpdating } from "../game/demand";
+import { builtCities, RIDES_PER_PERSON, smallPct, WORLD_PEOPLE, WORLD_RIDES, worldTotals, worldView } from "../game/worldTotals";
+import { citiesTransit, zoneTransit, type TransitShares } from "../game/transitModes";
 import { clockTime, dayOf, exact, money, moneyCash, usingUsd, withFullSymbol } from "../game/format";
 import { AVERAGE_DAY, awayNear, dateName, dateOf, dateRange, MONTH_LONG, rushRun, weekdayOf, whenAway, yearOf } from "../game/days";
 import { PERIODS, periodAt } from "../game/periods";
@@ -14,6 +15,8 @@ import { SkyBanner } from "./SkyBanner";
 import { StatusTag } from "./StatusTag";
 import { BusyTag } from "./BusyTag";
 import { ViewedLike } from "./Community";
+import { calculateViewTrips } from "../game/community";
+import { tripsOff } from "../game/loading";
 import { countryName, groupHolidays, holidaysNear, loadHolidays, rushNear, runToday, superDays, supersNear, type HolidaySpan, type RushSpan } from "../game/holidays";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { display, setDisplay, shownDay, shownDayOn } from "../game/ui";
@@ -21,10 +24,11 @@ import { splitTable, splitTip } from "../game/splitTip";
 import { lengthsOf, wantLengths } from "../game/zoneLengths";
 import { t, tList, tNumber, tSpaced } from "../i18n";
 import { tPlace } from "../i18n/places";
-import { world } from "../game/world";
+import { say, world } from "../game/world";
 import { liveMoney, moneyState } from "../game/money";
+import { cashShown } from "../game/pending";
 import { pointsShort, pointsShown } from "../game/points";
-import { Icon } from "./widgets";
+import { Icon, TransitSegs } from "./widgets";
 import { perfOff } from "../perfFlags";
 import { manageSaveSlot, saveSlotsState } from "../workers/clockClient";
 import { START_CASH } from "../workers/saveFile";
@@ -207,7 +211,8 @@ function Cash() {
   // T-728: a sandbox shows no cash; the hover has the money since the start
   if (m?.mode === "sandbox") return <div class="cash sandbox" data-tip={[t("topBar.infiniteMoney"), t("topBar.sinceDay1", { amount: money((live.cash - START_CASH) * 1e6) }), ...(tip ? [tip] : []), t("moneyTab.scaleTip")].join("\n")}>{t("topBar.sandbox")}</div>;
   // T-1865: after the split, in a box of fixed width (style.css .cash), so nothing beside it moves
-  const shown = m ? moneyCash(live.cash * 1e6) : "";
+  // T-4145: less what edits not yet in the money cost
+  const shown = m ? moneyCash(cashShown(live.cash) * 1e6) : "";
   return <div class={"cash num" + (usingUsd() ? "" : " cash-wide") + (shown.startsWith("−") ? " money-neg" : "")} data-tip={m ? [...(tip ? [tip] : []), t("moneyTab.scaleTip")].join("\n") : undefined}>{shown}</div>;
 }
 
@@ -294,7 +299,7 @@ function Speed() {
 
 /** The world's bar hover: the train trips/day in the cities (T-1440), the share of the world's
  * fixed trips a day and how that is reached (T-1301), then the cities' own split. */
-function worldShareTip(tot: ReturnType<typeof worldTotals>, day: string, note: string): string {
+function worldShareTip(tot: ReturnType<typeof worldTotals>, day: string, note: string, shares: TransitShares | null): string {
   const big = (n: number) => tNumber(n, { notation: "compact", compactDisplay: "long" });
   const world = t("topBar.worldTrips", { rides: big(WORLD_RIDES), people: big(WORLD_PEOPLE), each: tNumber(RIDES_PER_PERSON) });
   if (!tot.split || !tot.rides) return t("topBar.trainShare", { world, note });
@@ -302,7 +307,7 @@ function worldShareTip(tot: ReturnType<typeof worldTotals>, day: string, note: s
   return [
     t("topBar.tripsInCities", { count: exact(tot.rides.train), cities, note }),
     t("topBar.trainsCarry", { share: smallPct(tot.split.train), world }),
-    splitTip(joinWhere(t("topBar.inCitiesWithStations", { cities }), day), tot.citySplit, tot.rides, ""),
+    splitTip(joinWhere(t("topBar.inCitiesWithStations", { cities }), day), tot.citySplit, tot.rides, "", shares),
   ].join("\n");
 }
 
@@ -310,13 +315,24 @@ function worldShareTip(tot: ReturnType<typeof worldTotals>, day: string, note: s
 const joinWhere = (place: string, day: string) => tSpaced(place && day ? t("topBar.placeDay", { place, day }) : place || day);
 
 function SaveNotice() {
-  const state = saveSlotsState.value;
-  if (state.writable) return null;
+  const state = saveSlotsState.value, light = tripsOff.value;
+  const [going, setGoing] = useState(false);
+  // T-3851: a game opened without its trips; the button opens it again with them
+  const calc = light && <button class="btn save-notice-trips" disabled={going} onClick={() => {
+    setGoing(true);
+    void calculateViewTrips().then((why) => { if (why) { say(why, true); setGoing(false); } });
+  }}>{t("topBar.calculateTrips")}</button>;
   // T-3257: a network viewed from Community is kept nowhere until saved
   if (state.viewing) return <div class="save-notice" role="status">
-    <span>{t("topBar.viewing", { name: state.viewing.name })}</span>
+    <span>{t(light ? "topBar.viewingNoTrips" : "topBar.viewing", { name: state.viewing.name })}</span>
+    {calc}
     <button class="btn" onClick={() => manageSaveSlot("save")}>{t("topBar.viewSave")}</button>
   </div>;
+  if (light && state.writable) return <div class="save-notice" role="status">
+    <span>{t("topBar.noTrips")}</span>
+    {calc}
+  </div>;
+  if (state.writable) return null;
   return <div class="save-notice" role="status">
     <span>{state.reason ?? t("topBar.autosaveOff")}</span>
     <button class="btn" onClick={() => { savesOpen.value = true; }}>{t("topBar.saves")}</button>
@@ -349,6 +365,9 @@ export function TopBar() {
   // T-1851: one note for every case where the trips are being recomputed
   const note = demandView.value && (viewRecomputing.value || demandView.value.version === CACHE_VERSION) ? tSpaced(t("topBar.recomputing")) : "";
   const worldTip = total ? t("topBar.worldTip", { cities: total.cities, stations: total.stations }) : undefined;
+  // T-3695: the transit share by kind of line, with the setting on
+  const views = cityDemandViews.value;
+  const shares = !known ? null : total ? citiesTransit(builtCities().keys(), views) : city ? zoneTransit(views.get(city.id), city.id) : null;
   return (
     // T-3635: a page translator leaves the bar alone (numbers, a clock and a place name, all shown in the
     // game's language already); text it replaces would stop updating
@@ -356,11 +375,11 @@ export function TopBar() {
       {/* T-1108: the name takes what it needs up to a cap, on two lines at most, the whole name on hover */}
       {far ? <CityName id={null} name={t("topBar.world")} tip={worldTip} /> : <CityName id={city?.id ?? null} name={cityName} />}
       <div class="split">
-        <div data-tip={total ? worldShareTip(total, dayPhrase, note) : splitTable(where, known, rides, city ? lengthsOf(city.id) : null, note)} class={"split-row" + (viewUpdating.value ? " updating" : "")}
+        <div data-tip={total ? worldShareTip(total, dayPhrase, note, shares) : splitTable(where, known, rides, city ? lengthsOf(city.id) : null, note, shares)} class={"split-row" + (viewUpdating.value ? " updating" : "")}
           onPointerEnter={() => setOver(true)} onPointerLeave={() => setOver(false)}>
           <span class="bar-box">
             <span class="bar">
-              <i class="seg seg-train" style={{ width: s.train + "%" }} />
+              <TransitSegs train={s.train} shares={shares} />
               <i class="seg seg-walk" style={{ width: s.walk + "%" }} />
               <i class="seg seg-drive" style={{ width: s.drive + "%" }} />
               <i class="seg seg-none" style={{ width: (s.none ?? 0) + "%" }} />

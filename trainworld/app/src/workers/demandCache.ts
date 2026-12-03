@@ -8,8 +8,11 @@
 // snapshot, not their ids, since a load renumbers ids; the key is made the same way.
 //
 // The key: a SHA-256 of the network demand reads (the canonical form below), the SHA-256 of every
-// pack the solve covered and the market's, the app build, the worker count (sums are added in
-// worker order) and the perfOff flags. Any difference means no cache, never a wrong one.
+// pack the solve covered and the market's, the demand code's version (DEMAND_KEY, T-3926), the worker
+// count (sums are added in worker order) and the perfOff flags. Any other difference means no cache, never a
+// wrong one. T-4202: a result whose key differs only in the demand code's version or the worker count (an
+// update, the same network, zones and packs) stands in while this build solves: shown as the cache is, its
+// figures replaced by the fresh final (`standsIn`).
 
 import type { CityId } from "../game/cities";
 import type { CorridorRows, DayDemand, DemandView, IntercityDemand, LineDemand, PurposeDemand, StationDemand } from "../game/demand";
@@ -21,7 +24,11 @@ import type { NetworkSnapshot } from "./protocol";
 declare const __TW_BUILD__: string | undefined;
 /** The app build: set by vite.config.ts at each build and each dev-server start. */
 export const BUILD = typeof __TW_BUILD__ === "string" ? __TW_BUILD__ : "unknown";
-export const CACHE_FORMAT = 12; // raise when the cached result's layout changes
+declare const __TW_DEMAND__: string | undefined;
+/** T-3926: the demand code's version, set by vite.config.ts: in a build a hash of every source and data file the
+ * demand side runs (the same in every build of the same demand code), on the dev server new at each start. */
+export const DEMAND_KEY = typeof __TW_DEMAND__ === "string" ? __TW_DEMAND__ : "unknown";
+export const CACHE_FORMAT = 13; // raise when the cached result's layout changes (T-4202: an older demand code's result is read as a stand-in)
 /** The view version a cached result is shown under: no solve has it, so the workers answer no
  * question about it (a click waits for the fresh solve). */
 export const CACHE_VERSION = 0;
@@ -29,7 +36,8 @@ export const CACHE_VERSION = 0;
 /** What the cache key is made of, besides the network's hash (its storage key). */
 export interface CacheKey {
   format: number;
-  build: string;
+  /** DEMAND_KEY */
+  demand: string;
   workers: number;
   flags: string;
   /** zone id (and "market") -> SHA-256 of the pack's bytes; the zones are exactly the solve's */
@@ -55,18 +63,21 @@ interface StoredDay { view: StoredView; cities: [CityId, CityFigures][]; interci
 export interface StoredDemand extends CacheKey { at: number; round: number; days: StoredDay[]; modes?: { city: CityId; data: Float32Array; day?: number }; ahead?: CacheAhead;
   /** T-2136: the corridor rows the page held of the result's market, one place each (the zone in view's
    * and the built zones'), so a cached result shows them before any worker holds the market */
-  rows?: { place: number; rows: CorridorRows }[] }
+  rows?: { place: number; rows: CorridorRows }[];
+  /** T-2188: the figures are a city edit's local results, not a whole solve's: a load schedules the quiet refresh */
+  local?: true }
 /** T-1539: the network a load of a save works out, when this result is that network's: `save` the
  * clock worker's key of the save's network inputs (`saveNetKey`), `snapshot` the network it sent */
 export interface CacheAhead { save: string; snapshot: NetworkSnapshot }
 
-/** T-1539: a key of what a save's network snapshot is made from: its track bytes (ids dense) and the
- * header fields the snapshot reads. Equal keys give the same snapshot under the same build (the
- * stored result's key carries the build). */
+/** T-1539: a key of what a save's network snapshot is made from: its track bytes (ids dense), the
+ * header fields the snapshot reads, and the app build (T-3926: the clock worker that works the snapshot
+ * out is not in DEMAND_KEY, so another build's stored snapshot may not be this build's). Equal keys give
+ * the same snapshot. */
 export async function saveNetKey(track: Uint8Array, h: { city?: string; fares?: unknown; fleet?: number; fleetFast?: number; fleetBus?: number; mode?: string }): Promise<string> {
   // T-2679: the reference country changes no fare, so no key
   const { ref: _, ...fares } = (h.fares ?? {}) as { ref?: unknown };
-  const head = new TextEncoder().encode(JSON.stringify([h.city ?? "", h.fares ? fares : null, h.fleet ?? 0, h.fleetFast ?? 0, h.fleetBus ?? 0, h.mode ?? "normal"]));
+  const head = new TextEncoder().encode(JSON.stringify([h.city ?? "", h.fares ? fares : null, h.fleet ?? 0, h.fleetFast ?? 0, h.fleetBus ?? 0, h.mode ?? "normal", BUILD]));
   const net = withoutEras(track);
   const all = new Uint8Array(net.length + head.length);
   all.set(net);
@@ -90,9 +101,10 @@ function withoutEras(track: Uint8Array): Uint8Array {
 interface Svc {
   frame: unknown;
   fare: unknown;
-  stations: { id: string; x: number; y: number; complex?: number; upgrades?: number; fare?: number }[];
-  lines: { id: string; stops: string[]; tph: unknown; hopS: unknown; hopKm?: unknown; fast?: boolean; ferry?: boolean; tram?: boolean; fareDist?: boolean; passFares?: unknown; dwellS: unknown; wrapS?: number; cars: number; span?: unknown }[];
+  stations: { id: string; x: number; y: number; level?: number; complex?: number; upgrades?: number; fare?: number; street?: boolean }[];
+  lines: { id: string; stops: string[]; back?: string[]; tph: unknown; hopS: unknown; hopKm?: unknown; fast?: boolean; ferry?: boolean; boat?: number; brt?: boolean; catches?: unknown; tram?: boolean; fareDist?: boolean; passFares?: unknown; dwellS: unknown; wrapS?: number; cars: number; span?: unknown }[];
   passages?: [string, string][];
+  apart?: [string, string][];
 }
 
 /** T-3542: five periods' values (morning, midday, afternoon, evening, night) as the three rows they
@@ -115,15 +127,19 @@ export function canonical(svc: Svc): { text: string; stationIds: string[]; lineI
   const stations = svc.stations.map((s) => {
     let c: number | null = null;
     if (s.complex !== undefined) { if (!cx.has(s.complex)) cx.set(s.complex, cx.size); c = cx.get(s.complex)!; }
-    // T-3740: a fare zone only where there is one, so other networks keep their keys
-    return s.fare ? [s.x, s.y, c, s.upgrades ?? 0, s.fare] : s.upgrades ? [s.x, s.y, c, s.upgrades] : [s.x, s.y, c];
+    // T-3740: a fare zone only where there is one, so other networks keep their keys; T-3888: a level (the stairs) alike
+    if (s.level) return [s.x, s.y, c, s.upgrades ?? 0, s.fare ?? 0, s.level];
+    return s.fare ?[s.x, s.y, c, s.upgrades ?? 0, s.fare] : s.upgrades ? [s.x, s.y, c, s.upgrades] : [s.x, s.y, c];
   });
   // a circle's stand (T-798) and a service span (T-842) only where there is one, so other
-  // networks keep their keys
-  const lines = svc.lines.map((l) => ({ stops: l.stops.map((s) => place.get(s) ?? -1), tph: asRows(l.tph), hopS: runsAsRows(l.hopS), hopKm: l.hopKm ?? null, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: runsAsRows(l.dwellS), ...(l.wrapS ? { wrapS: l.wrapS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}) }));
+  // networks keep their keys; T-3926: the way back's stations, the boat size, a busway and a bus's
+  // catchment alike (the solve reads them, and the key no longer carries the clock worker's code)
+  const lines = svc.lines.map((l) => ({ stops: l.stops.map((s) => place.get(s) ?? -1), ...(l.back ? { back: l.back.map((s) => place.get(s) ?? -1) } : {}), tph: asRows(l.tph), hopS: runsAsRows(l.hopS), hopKm: l.hopKm ?? null, ...(l.fast ? { fast: true } : {}), ...(l.ferry ? { ferry: true } : {}), ...(l.boat !== undefined ? { boat: l.boat } : {}), ...(l.brt ? { brt: true } : {}), ...(l.catches ? { catches: l.catches } : {}), ...(l.tram ? { tram: true } : {}), ...(l.fareDist ? { fareDist: true } : {}), ...(l.passFares ? { passFares: l.passFares } : {}), dwellS: runsAsRows(l.dwellS), ...(l.wrapS ? { wrapS: l.wrapS } : {}), cars: l.cars, ...(l.span ? { span: l.span } : {}) }));
   // passages (T-1281) only where there are any
   const passages = svc.passages?.length ? { passages: svc.passages.map(([a, b]) => [place.get(a) ?? -1, place.get(b) ?? -1]) } : {};
-  return { text: JSON.stringify({ frame: svc.frame, fare: svc.fare, stations, lines, ...passages }), stationIds: svc.stations.map((s) => s.id), lineIds: svc.lines.map((l) => l.id) };
+  // T-4048: the separated pairs alike
+  const apart = svc.apart?.length ? { apart: svc.apart.map(([a, b]) => [place.get(a) ?? -1, place.get(b) ?? -1]) } : {};
+  return { text: JSON.stringify({ frame: svc.frame, fare: svc.fare, stations, lines, ...passages, ...apart }), stationIds: svc.stations.map((s) => s.id), lineIds: svc.lines.map((l) => l.id) };
 }
 
 export async function sha256(data: BufferSource | string): Promise<string> {
@@ -139,13 +155,19 @@ export const cacheAvailable = (): boolean => typeof crypto !== "undefined" && !!
 
 export function sameKey(a: CacheKey, b: CacheKey): string | null {
   if (a.format !== b.format) return "format";
-  if (a.build !== b.build) return "build";
+  if (a.demand !== b.demand) return "demand";
   if (a.workers !== b.workers) return "workers";
   if (a.flags !== b.flags) return "flags";
   const ka = Object.keys(a.packs).sort(), kb = Object.keys(b.packs).sort();
   if (ka.join() !== kb.join()) return "zones";
   for (const k of ka) if (a.packs[k] !== b.packs[k]) return "pack " + k;
   return null;
+}
+
+/** T-4202: a kept result whose key `a` differs from this build's `b` only in the demand code's version or the
+ * worker count, so it can stand in (its layout, zones and packs the same) while this build solves the network. */
+export function standsIn(a: CacheKey, b: CacheKey): boolean {
+  return (a.demand !== b.demand || a.workers !== b.workers) && sameKey({ ...a, demand: b.demand, workers: b.workers }, b) === null;
 }
 
 /** A final result's days as stored: `cities` the zones the solve covered (bare zones are left out;

@@ -7,17 +7,17 @@
 // game of their own (game/sharedSave.ts checks it both ways).
 
 import { effect, signal } from "@preact/signals";
-import { accountConfig, accountState, api, ApiError, fetchBytes, gameForShare, loadBoardSetting, playingGameId, session, slotOfGame } from "./account";
+import { accountConfig, accountState, api, ApiError, fetchBytes, gameForShare, loadBoardSetting, playingGameId, renameRefused, session, slotOfGame } from "./account";
 import { diagramForShare } from "../diagram/view";
 import { decodeShared, packShared, type DecodedShare, type SharedDrawing } from "../diagram/shared";
-import { exportForShare, manageSaveSlot, openView, saveSlotsState } from "../workers/clockClient";
+import { calculateTrips, exportForShare, manageSaveSlot, openView, saveSlotsState } from "../workers/clockClient";
 import { copyFromShare, CopyRefused, forShare, MAX_SHARED_SAVE } from "./sharedSave";
 import { t, tDate } from "../i18n";
 import { accountList } from "./accountGames";
 import { playedText } from "./gameTime";
 
 /** T-3132: Random, Biggest (`top`, by points) and Most liked; T-3652: Newest, shown only when the server says it has it */
-export type ShareView = "random" | "newest" | "top" | "liked";
+export type ShareView = "random" | "newest" | "top" | "liked" | "bookmarked";
 export type ReportReason = "offensive" | "fake-score" | "other";
 
 export interface ShareRow {
@@ -48,6 +48,7 @@ const FLAG = /[?&]community(?:[=&]|$)/.test(location.search);
 const available = (c: typeof accountConfig.value) => c?.trainworldCommunity === true || (FLAG && c?.trainworldCommunityPreview === true);
 export const communityOn = () => accountState.value === "on" && available(accountConfig.value);
 const on = () => accountState.peek() === "on" && available(accountConfig.peek());
+const communityLive = on;
 
 const SHARE_ID = /^[a-z2-9]{8}$/;
 /** The share a `?share=<id>` link opened, until Community shows it. The switch leaves the address bar at once, so a
@@ -103,9 +104,28 @@ export async function fetchShare(id: string): Promise<ShareRow> {
   catch (e) { throw plain(e, "share"); }
 }
 
+/** T-3851: whether View calculates the network's trips (the tick beside it), remembered in this browser; off by
+ * default, so a network opens in seconds with no demand loaded */
+const VIEW_TRIPS_KEY = "tw.community.viewTrips";
+export const viewTrips = signal<boolean>((() => { try { return localStorage.getItem(VIEW_TRIPS_KEY) === "1"; } catch { return false; } })());
+export function setViewTrips(on: boolean) {
+  viewTrips.value = on;
+  try { localStorage.setItem(VIEW_TRIPS_KEY, on ? "1" : "0"); } catch { /* kept for this page only */ }
+}
+/** T-3851: the game in hand, opened without its trips, opened again with them; the share it came from rides the reload
+ * so its heart stays. A reason to show, "" once the reload is under way. */
+export async function calculateViewTrips(): Promise<string> {
+  const v = viewedShare.peek();
+  if (v && saveSlotsState.peek().viewing) { try { sessionStorage.setItem(VIEWED_KEY, v.id); } catch { /* the heart waits for the next view */ } }
+  const why = await calculateTrips();
+  if (why) { try { sessionStorage.removeItem(VIEWED_KEY); } catch { /* none */ } }
+  return why;
+}
+
 /** View a share's save as a game (T-3257): downloaded, checked (game/sharedSave.ts), then the page reloads into it,
- * kept nowhere until the player saves it, as `name`. Resolves with a reason to show, "" once the reload is under way,
- * null when the player chose to stay on the network they were viewing. */
+ * kept nowhere until the player saves it, as `name`, its trips calculated or not as `viewTrips` says (T-3851).
+ * Resolves with a reason to show, "" once the reload is under way, null when the player chose to stay on the network
+ * they were viewing. */
 export async function openSharedView(row: ShareRow, name: string): Promise<string | null> {
   let bytes: Uint8Array;
   try {
@@ -123,7 +143,7 @@ export async function openSharedView(row: ShareRow, name: string): Promise<strin
   viewedShare.value = { id: row.id, seen: false, name: "", slot: "" };
   try { sessionStorage.setItem(VIEWED_KEY, row.id); } catch { /* the button then waits for a game opened without a reload */ }
   const undo = () => { viewedShare.value = before; try { sessionStorage.removeItem(VIEWED_KEY); } catch { /* none */ } };
-  try { const why = await openView(bytes, name); if (why !== "") undo(); return why; }
+  try { const why = await openView(bytes, name, viewTrips.peek()); if (why !== "") undo(); return why; }
   catch { undo(); return t("community.errCopyBad"); }
 }
 
@@ -148,6 +168,7 @@ function plain(e: unknown, act: "share" | "like" | "report"): Error {
     case "full": return new Error(t("community.errFull"));
     case "broken": return new Error(t("community.errDown"));
     case "own": return new Error(t("community.errOwn"));
+    case "rename-limit": return renameRefused(e)!;
   }
   if (err.status === 404) return new Error(t("community.errGone"));
   if (err.status === 429) return new Error(t("community.errBusy"));
@@ -235,7 +256,7 @@ export async function shareGame(name: string, copy: boolean, title: string): Pro
     // T-3144: the title is the game's name unless the player typed another
     const sent = (title.trim() || slot?.name || "").slice(0, TITLE_MAX);
     const form = new FormData();
-    form.append("meta", JSON.stringify({ game, ...(name ? { name } : {}), copy, ...counts, ...(sent ? { title: sent } : {}) }));
+    form.append("meta", JSON.stringify({ game, ...(name ? { name } : {}), copy, ...counts, ...(slot?.cities?.length ? { zones: slot.cities.slice(0, 64) } : {}), ...(sent ? { title: sent } : {}) }));
     form.append("drawing", blob, "drawing.json.gz");
     if (save) form.append("save", new Blob([save as BlobPart]), "game.save");
     await api("POST", "trainworld/community", undefined, { form });
@@ -265,11 +286,74 @@ export const communityNewestOn = () => accountConfig.value?.trainworldCommunityN
 export const SEARCH_MAX = 40;
 
 export async function fetchShares(view: ShareView, city: string, seed: string, search = "", offset = 0): Promise<ShareList> {
+  if (view === "bookmarked") return fetchBookmarked(offset);
   const q = new URLSearchParams({ view, city, seed });
   if (offset) q.set("offset", String(offset));
   if (search) q.set("q", search.slice(0, SEARCH_MAX));
   const j = await api<ShareList>("GET", `trainworld/community/list?${q}`);
   return { ...j, rows: j.rows ?? [] };
+}
+
+// T-4005: bookmarks. The browser keeps the list (newest first); signed in, the account keeps it too through
+// shonei-server's `.../bookmark` and `list?view=bookmarked`. A server without them answers 404 or 400, and the list
+// stays in the browser alone until a later page load tries again. The first time an account is seen here, the two
+// lists are merged; after that the account's is the list. A bookmark made signed out clears that mark, so the next
+// sign-in merges again.
+const BOOKMARKS_KEY = "tw.community.bookmarks", MERGED_KEY = "tw.community.bookmarksMerged";
+const readKey = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
+const writeKey = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* kept for this page only */ } };
+export const bookmarks = signal<string[]>((() => {
+  try { const v = JSON.parse(readKey(BOOKMARKS_KEY) ?? "[]"); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && SHARE_ID.test(x)) : []; } catch { return []; }
+})());
+function setBookmarks(ids: string[]) { bookmarks.value = ids; writeKey(BOOKMARKS_KEY, JSON.stringify(ids)); }
+/** a server without bookmarks: 404 "not found" on the mark, 400 on the list's view */
+const noBookmarkRoute = (e: unknown) => e instanceof ApiError && (e.status === 400 || (e.status === 404 && e.code !== "no-share"));
+let serverBookmarks = true;
+
+export async function setBookmarked(id: string, on: boolean): Promise<void> {
+  const rest = bookmarks.peek().filter((x) => x !== id);
+  setBookmarks(on ? [id, ...rest] : rest);
+  if (!session.peek()) { writeKey(MERGED_KEY, ""); return; }
+  if (!serverBookmarks || !communityLive()) return;
+  try { await api(on ? "PUT" : "DELETE", `trainworld/community/${encodeURIComponent(id)}/bookmark`); }
+  catch (e) { if (noBookmarkRoute(e)) serverBookmarks = false; }
+}
+
+let syncing = "";
+/** Merge or read the account's bookmarks once Community is on and someone is signed in. */
+async function syncBookmarks(acct: string) {
+  if (syncing === acct || !serverBookmarks) return;
+  syncing = acct;
+  try {
+    const l = await api<{ rows?: { id: string }[] }>("GET", "trainworld/community/list?view=bookmarked");
+    const there = (l.rows ?? []).map((r) => r.id), merged = readKey(MERGED_KEY) === acct;
+    if (merged) { setBookmarks(there); return; }
+    const here = bookmarks.peek(), gone = new Set<string>();
+    for (const id of here.filter((x) => !there.includes(x)).reverse()) {
+      try { await api("PUT", `trainworld/community/${encodeURIComponent(id)}/bookmark`); }
+      catch (e) {
+        if (e instanceof ApiError && e.code === "no-share") gone.add(id);
+        else throw e;
+      }
+    }
+    setBookmarks([...here, ...there.filter((x) => !here.includes(x))].filter((x) => !gone.has(x)));
+    writeKey(MERGED_KEY, acct);
+  } catch (e) { if (noBookmarkRoute(e)) serverBookmarks = false; /* else tried again next time */ }
+  finally { syncing = ""; }
+}
+effect(() => { const acct = session.value?.account.id; if (acct && communityOn()) void syncBookmarks(acct); });
+
+/** One page of the Bookmarked list: each share's card, asked for one by one. One that is hidden or gone (404) is
+ * dropped from the list. */
+async function fetchBookmarked(offset: number): Promise<ShareList> {
+  const ids = bookmarks.peek(), page = ids.slice(offset, offset + 12);
+  const got = await Promise.all(page.map((id) => api<ShareRow>("GET", `trainworld/community/${encodeURIComponent(id)}`).catch((e) => {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  })));
+  const gone = page.filter((_, i) => !got[i]);
+  if (gone.length) setBookmarks(bookmarks.peek().filter((x) => !gone.includes(x)));
+  return { view: "bookmarked", city: "", seed: "", count: ids.length - gone.length, rows: got.filter((r): r is ShareRow => !!r) };
 }
 
 export const newSeed = () => Math.random().toString(36).slice(2, 12);

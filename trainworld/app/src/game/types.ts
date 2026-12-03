@@ -62,6 +62,8 @@ export interface StationInput {
   line?: ArrayLike<number>;
   /** T-2194: a port, for ferries (no track or platform), and its berth, longitude and latitude */
   port?: [number, number];
+  /** T-3378: a BRT station beside a road (no track), where only BRT lines stop */
+  brt?: true;
   /** a tram stop: tram track's own 20-80 m platform (T-2926) */
   tram?: true;
   /** T-3332: a one-track station: 1 on double track (`oneHeading` its trains' way, rad, counter-clockwise from east), 2 on single track, where trains cannot pass */
@@ -69,7 +71,13 @@ export interface StationInput {
   oneHeading?: number;
   /** one platform track: pays a share of the station upkeep (`MoneyState.upkeepOnePlatform`) */
   onePlatform?: true;
+  /** T-3922: the upkeep a game day of its upgrades and its share of its passages and building, US$ */
+  upgradeUpkeep?: number;
 }
+
+/** T-3423: a group around a line's own group: its number, name ("" for its oldest line's) and bullet
+ * text and colour set by hand ("" for none) */
+export interface OuterGroup { group: number; name: string; symbol: string; colour: string }
 
 export interface LineInput {
   id: LineId;
@@ -96,6 +104,8 @@ export interface LineInput {
   /** T-1813: the group's bullet text and colour set by hand, absent or "" for none */
   groupSymbol?: string;
   groupColour?: string;
+  /** T-3423: the groups `group` sits in, nearest first; absent for none */
+  outer?: OuterGroup[];
   /** T-3333: the hidden twin of a line run on both pairs of quad track, the line it runs the other pair
    * for: in every sum, never in a list (`listedLines`) */
   twinOf?: LineId;
@@ -132,6 +142,8 @@ export interface TrackEdge {
   vminKmh: number;
   /** T-3405: the player's speed limit on it, km/h; absent for none */
   limit?: number;
+  /** T-3893: the ramp length per level its ramps aim for, m; absent for the default. Pieces join only when equal. */
+  ramp?: number;
   levelMin: Level;
   levelMax: Level;
   /** lines whose path uses it */
@@ -156,6 +168,8 @@ export interface TrackNode {
   bus?: true;
   /** T-2194: a port: a station with no track, so no place to snap track to */
   port?: true;
+  /** T-3378: a BRT station: a station beside a road on no track, so no place to snap track to */
+  brtStation?: true;
   /** `TrackApi.node_kind` where it is a tram's (2 or 3, T-2926); absent for rail */
   kind?: number;
 }
@@ -167,8 +181,21 @@ export interface Save {
   lines: LineInput[];
   /** stations the player linked into one complex (T-197), each pair once */
   links: [StationId, StationId][];
+  /** T-4048: stations the player separated, which the complex distance rule does not join; absent when none */
+  apart?: [StationId, StationId][];
   /** the station buildings (T-2217, game/buildings.ts) */
   buildings?: BuildingInput[];
+  /** T-4080: the bus stops the player named (kept stops with a name), absent when none */
+  keeps?: KeepInput[];
+}
+
+/** A kept bus stop with a name (T-4080, `TrackApi.keeps`): the spot the name belongs to, world metres. The bus stops within
+ * `KEEP_M` of it take the name. */
+export interface KeepInput {
+  id: number;
+  x: number;
+  y: number;
+  name: string;
 }
 
 /** A station building as the track model lists it (T-2217, `TrackApi.buildings_info`). */
@@ -188,6 +215,10 @@ export type LineStatus =
   | "planned"
   /** its path lost track, or a stop went */
   | "broken";
+
+/** T-4013: what riders may do at a stop, beside both: board only, or get off only (sim `BOARD_ONLY`, `ALIGHT_ONLY`) */
+export const BOARD_ONLY = 1, ALIGHT_ONLY = 2;
+export type StopOnly = typeof BOARD_ONLY | typeof ALIGHT_ONLY;
 
 export interface LineStats {
   status: LineStatus;
@@ -242,6 +273,9 @@ export interface LineStats {
   backStops?: string[];
   /** T-3711: the stops the player made one way with a shift-click; absent for none */
   oneStops?: string[];
+  /** T-4013: the stops where riders only board (1) or only get off (2), by station id (`TrackApi::line_stop_only`);
+   * absent for none */
+  stopOnly?: Record<string, StopOnly>;
   /** T-2895: the player set its stop order by hand (`TrackApi::line_hand`) */
   hand: boolean;
   /** a loop (T-798): its last stop is its first; a circle carries on round there, a balloon turns
@@ -249,6 +283,8 @@ export interface LineStats {
   loop: "circle" | "balloon" | null;
   /** T-2981: a loop that runs one way, round in the direction it was drawn, with all its trains */
   oneWay: boolean;
+  /** T-3835: set both ways, it runs one way, as one-way track takes it round only one way */
+  oneWayByTrack?: true;
   /** T-2987: the player's speed limit for the line's trains, km/h; 0 for none */
   limit: number;
   /** T-3758: its rides pay the distance fare where the game has fare zones; absent: zone fares */
@@ -351,6 +387,9 @@ export interface WorldView {
   /** T-819: per demand period, the edges whose track is at capacity, with the fuller direction's
    * utilisation and trains an hour */
   fullTrack: Map<EdgeId, { rho: number; tph: number }>[];
+  /** T-4178: per line, the nodes where its trains reverse partway and that turn limits it (`TrackApi.turn_limits`),
+   * with the most trains an hour it lets the line run */
+  turnLimits: Map<LineId, Map<number, number>>;
   /** T-3542: the rows (3, 4 or 5) lines following the game's set their trains in */
   periods: number;
   /** T-3542: the hours lines following the game's split their day at (five, `Cuts`) */
@@ -378,9 +417,12 @@ export type Selection =
   | { kind: "line"; line: LineId }
   /** a line group's view (T-1791): its group number */
   | { kind: "group"; group: number }
-  /** T-2949: a stop that two or more bus lines share: their ids, and the id of one of its stops (its name) */
-  | { kind: "busStop"; lines: LineId[]; stop: string }
+  /** T-2949, T-3890: a bus stop that is no train station's: its id and where it is drawn (stops are placed
+   * again on every edit, so the panel finds it again by place) */
+  | { kind: "busStop"; stop: string; at: [number, number] }
   | { kind: "station"; station: StationId }
+  /** T-4341: a station building with no station inside, picked on its floor (one with stations picks their complex) */
+  | { kind: "building"; id: number }
   | { kind: "track"; edge: EdgeId }
   | { kind: "junction"; node: NodeId }
   /** a train: its profile (line, run, demand level) and departure, absolute game seconds */

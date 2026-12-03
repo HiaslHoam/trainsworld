@@ -34,8 +34,10 @@ fn fit_here(v: &[Pi], scaled: bool) -> Fit {
 
 /// The level a bridge runs at.
 const BRIDGE_LEVEL: i8 = 1;
-/// A ramp up to the bridge, m.
-const RAMP: f64 = RAMP_PER_LEVEL;
+/// A ramp up to the bridge, m: the ramps of the track being laid (T-3027, `geom::with_ramps`).
+fn ramp() -> f64 {
+    geom::ramps().per_level
+}
 /// Land kept between a ramp and the water's edge: the mask is read every `WATER_STEP`.
 const SHORE: f64 = WATER_STEP + 2.0;
 /// Ramps that a curve in the way keeps off their place move back by this, up to `MAX_SHIFT`.
@@ -163,7 +165,7 @@ fn bridge_in(verts: &[Pi], scaled: bool, spans: Spans, fine: bool, lift: [bool; 
     for w in &wet {
         let z = [w[0] - SHORE, w[1] + SHORE];
         match zones.last_mut() {
-            Some(last) if last[1] > 0.0 && z[0] - last[1] < 2.0 * RAMP + 2.0 * SHORE => last[1] = last[1].max(z[1]),
+            Some(last) if last[1] > 0.0 && z[0] - last[1] < 2.0 * ramp() + 2.0 * SHORE => last[1] = last[1].max(z[1]),
             _ => zones.push(z),
         }
     }
@@ -188,8 +190,8 @@ fn lay(f: &Fit, verts: &[Pi], scaled: bool, zones: &[[f64; 2]], wet: &[[f64; 2]]
     for (i, z) in zones.iter().enumerate() {
         if !is_up {
             // the ramp up, ending at the stretch's start, moved back while a curve keeps it off
-            let floor = ramps.last().map_or(0.0, |r| r.c + RAMP / 2.0);
-            let mut at = shifts().map(|s| z[0] - s - RAMP / 2.0).take_while(|&c| c - RAMP / 2.0 >= floor - 1e-9);
+            let floor = ramps.last().map_or(0.0, |r| r.c + ramp() / 2.0);
+            let mut at = shifts().map(|s| z[0] - s - ramp() / 2.0).take_while(|&c| c - ramp() / 2.0 >= floor - 1e-9);
             match at.find_map(|c| one_ramp(f, verts, scaled, &ramps, start_up, c)) {
                 Some(r) => ramps.push(r),
                 // the start, a new node, stays up
@@ -206,8 +208,8 @@ fn lay(f: &Fit, verts: &[Pi], scaled: bool, zones: &[[f64; 2]], wet: &[[f64; 2]]
             break;
         }
         // the ramp down, starting at the stretch's end, leaving room for the next ramp up
-        let ceil = if i < last { zones[i + 1][0] - RAMP } else { f.len };
-        let mut at = shifts().map(|s| z[1] + s + RAMP / 2.0).take_while(|&c| c + RAMP / 2.0 <= ceil + 1e-9);
+        let ceil = if i < last { zones[i + 1][0] - ramp() } else { f.len };
+        let mut at = shifts().map(|s| z[1] + s + ramp() / 2.0).take_while(|&c| c + ramp() / 2.0 <= ceil + 1e-9);
         match at.find_map(|c| one_ramp(f, verts, scaled, &ramps, start_up, c)) {
             Some(r) => {
                 ramps.push(r);
@@ -220,14 +222,14 @@ fn lay(f: &Fit, verts: &[Pi], scaled: bool, zones: &[[f64; 2]], wet: &[[f64; 2]]
             None => return None,
         }
     }
-    let (nv, g) = build(f, verts, scaled, &ramps, start_up)?;
+    let (nv, g) = build(f, verts, scaled, &ramps, &|k| level_after(k, start_up), true)?;
     water_held(&g, wet).then_some(nv)
 }
 
 /// A ramp centred at `c` after `ramps`, with the nearest vertices that hold it; None where none do
 /// or it would not lie on the alignment.
 fn one_ramp(f: &Fit, verts: &[Pi], scaled: bool, ramps: &[Ramp], up: bool, c: f64) -> Option<Ramp> {
-    if c < RAMP / 2.0 - 1e-9 || c > f.len - RAMP / 2.0 + 1e-9 {
+    if c < ramp() / 2.0 - 1e-9 || c > f.len - ramp() / 2.0 + 1e-9 {
         return None;
     }
     let cap = c.min(f.len - c);
@@ -241,17 +243,72 @@ fn one_ramp(f: &Fit, verts: &[Pi], scaled: bool, ramps: &[Ramp], up: bool, c: f6
     for d in spans {
         // a vertex next to the end node is the end node
         let d = if d > cap - 0.5 { cap } else { d };
-        if d < RAMP / 2.0 - 1e-9 || tried.contains(&d) {
+        if d < ramp() / 2.0 - 1e-9 || tried.contains(&d) {
             continue;
         }
         tried.push(d);
         with.push(Ramp { c, d });
-        if build(f, verts, scaled, &with, up).is_some_and(|(_, g)| ramp_in_place(&g, c, level_after(with.len(), up) == 0)) {
+        if build(f, verts, scaled, &with, &|k| level_after(k, up), true).is_some_and(|(_, g)| ramp_in_place(&g, c, level_after(with.len(), up) == 0)) {
             return Some(Ramp { c, d });
         }
         with.pop();
     }
     None
+}
+
+/// T-4112: `verts` with its ramps laid where the height profile `want` has them (`Fit::vert`, along
+/// `verts`), as the same alignment: what a piece cut in two needs where the cut moved a vertex that held a
+/// ramp (an arc cut in two gives each part a PI at the middle of its own part of the arc). A ramp still where
+/// it was keeps its vertices; one that moved is held by a vertex either side of it, as a bridge's are. None
+/// where they cannot all be held where they were.
+pub fn hold_ramps(verts: &[Pi], scaled: bool, want: &[[f64; 2]]) -> Option<Vec<Pi>> {
+    let n = verts.len();
+    // the shape alone: the levels the cut left may be ones no ramp fits between
+    let flat: Vec<Pi> = verts.iter().map(|p| Pi { level: 0, ..*p }).collect();
+    let f = fit_here(&flat, scaled);
+    if n < 2 || !f.issues.is_empty() || f.pieces.is_empty() {
+        return None;
+    }
+    let level = |z: f64| (z / LEVEL_H).round() as i8;
+    let spans = geom::profile_ramps(want);
+    let mut levels = vec![level(want.first()?[1])];
+    levels.extend(spans.iter().map(|r| level(r[3])));
+    if verts[0].level != levels[0] || verts[n - 1].level != levels[spans.len()] {
+        return None;
+    }
+    // no ramp: every vertex at the one level (a cut beside a ramp gives the PIs of the arc it cut the arc's level)
+    if spans.is_empty() {
+        return Some(verts.iter().map(|p| Pi { level: levels[0], ..*p }).collect());
+    }
+    let after = |k: usize| levels[k.min(spans.len())];
+    // the ramps `verts` lay now, each with its pair of vertices (in order, one pair per change of level)
+    let pairs: Vec<usize> = (0..n - 1).filter(|&k| verts[k].level != verts[k + 1].level).collect();
+    let now = geom::profile_ramps(&fit_here(verts, scaled).vert);
+    let same = |p: &[f64; 4], q: &[f64; 4]| (p[0] - q[0]).abs() < 1.0 && (p[1] - q[1]).abs() < 1.0 && p[2] == q[2] && p[3] == q[3];
+    let mut ramps: Vec<Ramp> = vec![];
+    for (k, w) in spans.iter().enumerate() {
+        let (a, b) = (w[0], w[1]);
+        // unmoved: its own vertices again, which also keep a ramp its neighbours squeeze short as it was
+        if let Some(j) = (pairs.len() == now.len()).then(|| now.iter().position(|r| same(r, w))).flatten() {
+            let (u, v) = (f.vert_s[pairs[j]], f.vert_s[pairs[j] + 1]);
+            ramps.push(Ramp { c: (u + v) / 2.0, d: (v - u) / 2.0 });
+            continue;
+        }
+        let (c, half) = ((a + b) / 2.0, (b - a) / 2.0);
+        let cap = c.min(f.len - c);
+        // as `one_ramp`: the nearest vertices that hold it, those the alignment has among them
+        let mut ds: Vec<f64> = HALF_SPANS.iter().copied().chain([half + 0.01, cap]).chain((1..n - 1).map(|i| (f.vert_s[i] - c).abs())).map(|d| if d > cap - 0.5 { cap } else { d }).filter(|&d| d >= half - 1e-9).collect();
+        ds.sort_by(f64::total_cmp);
+        ds.dedup_by(|p, q| (*p - *q).abs() < 1e-6);
+        let d = ds.into_iter().find(|&d| {
+            let mut with = ramps.clone();
+            with.push(Ramp { c, d });
+            build(&f, verts, scaled, &with, &after, false).is_some_and(|(_, g)| geom::same_profile(&g.vert[..g.vert.len().min(2 * k + 3)], &want[..(2 * k + 3).min(want.len())], 1.0))
+        })?;
+        ramps.push(Ramp { c, d });
+    }
+    let (nv, g) = build(&f, verts, scaled, &ramps, &after, false)?;
+    geom::same_profile(&g.vert, want, 1.0).then_some(nv)
 }
 
 /// Corners further than this along the alignment from water (fit units) are left as they are by
@@ -428,7 +485,7 @@ fn raised(sub: &[(Pi, f64)], s0: f64, s1: f64, stay_up: [bool; 2], scaled: bool)
 fn ramp_in_place(g: &Fit, c: f64, down: bool) -> bool {
     let (lo, hi) = if down { (LEVEL_H, 0.0) } else { (0.0, LEVEL_H) };
     let h = |s: f64| geom::height_at(&g.vert, s);
-    (h(c - RAMP / 2.0 - 0.02) - lo).abs() < 0.05 && (h(c + RAMP / 2.0 + 0.02) - hi).abs() < 0.05 && (h(c) - LEVEL_H / 2.0).abs() < 0.05
+    (h(c - ramp() / 2.0 - 0.02) - lo).abs() < 0.05 && (h(c + ramp() / 2.0 + 0.02) - hi).abs() < 0.05 && (h(c) - LEVEL_H / 2.0).abs() < 0.05
 }
 
 fn floor_mm(v: f64) -> f64 {
@@ -436,9 +493,9 @@ fn floor_mm(v: f64) -> f64 {
 }
 
 /// The alignment with the ramps `ramps` (in order along it) and no others, fitted.
-fn build(f: &Fit, verts: &[Pi], scaled: bool, ramps: &[Ramp], up: bool) -> Option<(Vec<Pi>, Fit)> {
+/// `after(k)`: the level after the first k ramps; `along` as for `settle`.
+fn build(f: &Fit, verts: &[Pi], scaled: bool, ramps: &[Ramp], after: &dyn Fn(usize) -> i8, along: bool) -> Option<(Vec<Pi>, Fit)> {
     let n = verts.len();
-    let after = |k: usize| level_after(k, up);
     let mut reqs: Vec<Req> = vec![];
     for (k, r) in ramps.iter().enumerate() {
         let (u, v) = (r.c - r.d, r.c + r.d);
@@ -489,7 +546,7 @@ fn build(f: &Fit, verts: &[Pi], scaled: bool, ramps: &[Ramp], up: bool) -> Optio
         }
     }
     nv.push(Pi::new(verts[n - 1].x, verts[n - 1].y, 0.0, after(ramps.len())));
-    let g = settle(f, &mut nv, scaled)?;
+    let g = settle(f, &mut nv, scaled, along)?;
     Some((nv, g))
 }
 
@@ -511,7 +568,7 @@ fn slice(piece: &Piece, scaled: bool, reqs: &[Req]) -> Option<Vec<V>> {
             // it can be, so that one is as narrow as it can, since the pair reaches that far past
             // the second end.
             let gap = r.x - cur;
-            let h = if gap - (RAMP - MIN_CUT) < MIN_CUT { gap } else { RAMP - MIN_CUT };
+            let h = if gap - (ramp() - MIN_CUT) < MIN_CUT { gap } else { ramp() - MIN_CUT };
             (left, right) = (r.x - h, r.x + h);
         } else {
             // the second end is further on: this piece runs to the end of the arc
@@ -548,9 +605,9 @@ fn slice(piece: &Piece, scaled: bool, reqs: &[Req]) -> Option<Vec<V>> {
     }).collect())
 }
 
-/// The new alignment fits and is the old one. Radii that the millimetre grid left a hair too big
-/// are eased.
-fn settle(f: &Fit, nv: &mut [Pi], scaled: bool) -> Option<Fit> {
+/// The new alignment fits and is the old one, each chainage at the same place where `along`. Radii that
+/// the millimetre grid left a hair too big are eased.
+fn settle(f: &Fit, nv: &mut [Pi], scaled: bool, along: bool) -> Option<Fit> {
     let mut g = fit_here(nv, scaled);
     for _ in 0..10 {
         let bad = g.clamped.clone();
@@ -567,8 +624,17 @@ fn settle(f: &Fit, nv: &mut [Pi], scaled: bool) -> Option<Fit> {
     }
     let mut s = 0.0;
     while s < f.len {
-        let (a, b) = (geom::pos_at(&f.pieces, s), geom::pos_at(&g.pieces, s));
-        if (a.0 - b.0).hypot(a.1 - b.1) > 0.25 {
+        let b = geom::pos_at(&g.pieces, s);
+        // T-4112: in the world frame an arc's chainage runs at one scale over the whole arc, so an arc cut into
+        // several puts the same chainage up to about half a metre further along on a long one; `along` false
+        // asks only that the new alignment lie on the old
+        let off = if along {
+            let a = geom::pos_at(&f.pieces, s);
+            (a.0 - b.0).hypot(a.1 - b.1)
+        } else {
+            geom::project(&f.pieces, b.0, b.1).1
+        };
+        if off > 0.25 {
             return None;
         }
         s += 25.0;

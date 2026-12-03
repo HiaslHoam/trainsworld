@@ -23,7 +23,7 @@ What Canada's data changed, rule by rule (sources in notes/T-277.md, the adapter
   counted at home): their jobs are put back at workplaces by employment income band, and "no
   fixed workplace" workers added in proportion. Downtown Toronto is probably still under its
   pre-pandemic job count; for today's commuting with 24.7% at home it is plausible. Not
-  reweighted by OSM offices (DECISIONS-to-2026-10-19 2026-10-13).
+  reweighted by OSM offices (T-277).
 - **Work from home** is one share for the whole pack (Labour Force Survey, May 2024, Toronto CMA
   24.7%), applied as "the same fraction of 2021's at-home workers commutes again" at both ends,
   Hamilton and Oshawa included (28.3% and 27.3% at home in 2021; their own current share is
@@ -482,7 +482,16 @@ notes/T-420.md has the tables.
   mask and OSM roads, the same for every country) there is no car and no walk; the player's network
   is the only way, its share held only by the ratio curve's 3-4x fade against a car on a bridge
   that is not there, and the rest no way serves. No constant. Car ferries count as no road, one
-  rule everywhere (Anita, 2026-11-03). Why it may not carry over: where road ferries are part of
+  rule everywhere (Anita, 2026-11-03). The regional market takes the same rule between places on
+  two landmasses with no flight (T-2216, Anita's call 2026-11-20; Vancouver - Victoria, Singapore - Batam):
+  longer trips, commutes and outings, each against its own car's cost on that bridge. It takes it
+  too between 6 km zones on two lands (T-2216 stage 2, Anita's yes 2026-11-20; Sado in Niigata's
+  place, Okinawa's outer islands, Aegina in Athens's): a zone's land is its main part's (T-2213's
+  `zone_parts`), its place's landmass on the pack's most populous part, else the part's world
+  landmass where the part reaches the grid's edge or lies on another landmass than the main part,
+  else an island of its own. A plane between the two places stays; there is none within a place. A
+  zone's people walk and ride only to stations on its land (a station's land is its nearest site's).
+  Why it may not carry over: where road ferries are part of
   the road network (Sweden's vägfärjor, Norway's riksvei ferries, the Philippines' RoRo routes,
   Indonesia's ASDP crossings) an island keeps a real car the model takes away, and a player's
   boat there fills with drivers who in fact cross by car; OSM ways a car can use but the public
@@ -502,7 +511,7 @@ notes/T-420.md has the tables.
   as the level is seen.
 - **Rail propensity** (T-636, docs/demand-mode.md 4.3). None: `asc_rail` is 0 everywhere, so rail
   and the car are judged on time and money alone, by the ratio curve; Anita chose a sensible and
-  clear model over fitting the real cities (DECISIONS-to-2026-10-19 2026-10-17). A rail constant for the
+  clear model over fitting the real cities (DECISIONS.md, T-621). A rail constant for the
   everyday layer exists as a parameter at 0 (`everyday_asc_rail`), and the country table
   (`api::COUNTRY_ASC_RAIL`) is empty. The real cities' station entries are the loose check
   (notes/T-636.md). Why it may not carry over: with no constant, habit, income, bus competition and what the car is
@@ -637,21 +646,29 @@ notes/T-420.md has the tables.
   Paris) nearly every cell is in reach and nothing moves; where stations are far apart a far
   subzone's riders gather on its cells nearer the station, more than in New York (notes/T-1920.md).
 - **Walking the whole way** (T-558, T-636, docs/demand-mode.md 4.3 "Walking"). A mode in the choice
-  beside rail and the car (or other), at 1.5 perceived minutes a minute at every length, with a
-  bonus of 10 perceived minutes against the car (`walk_bonus_min`) for what a short drive costs beyond
-  its road time, one value for commutes and everyday trips and for every country. A commute walks
-  between six home and six job cells of its zones, not their 2 km centres (T-587), so its walk
-  shares by distance follow the everyday layer's. Why it may not
-  carry over: walking tolerance differs by climate, culture, street design and safety, and the
-  bonus also stands for how much a short drive costs beyond its road time, which differs with car
-  ownership and parking. Check: a country's travel survey walk shares by distance (NHTS,
-  England's NTS, France's EMP, Japan's person-trip surveys) and its census walk-to-work share.
+  beside rail and the car (or other), at 1.5 perceived minutes a minute at every length, with no
+  head start (`walk_bonus_min` 0 since T-3888; 10 before), one rule for commutes and everyday trips
+  and for every country. A tenth of every trip's people (`walk_tier`) never walk it whole past 800 m
+  (`walk_tier_m`) and are let off the walking rule (T-3888): about 5% of people can't walk far
+  (US ACS 6.7% with serious difficulty, fewer trips), the rest stands for those who won't. A commute
+  walks between six home and six job cells of its zones, not their 2 km centres (T-587), so its walk
+  shares by distance follow the everyday layer's. Why it may not carry over: walking tolerance
+  differs by climate, culture, street design and safety, and the share who can't walk far with age
+  (people 65+ are 29% of Japan, 3% of Nigeria). Check: a country's travel survey walk shares by
+  distance (NHTS, England's NTS, France's EMP, Japan's person-trip surveys) and its census
+  walk-to-work share.
+- **The boarding cost** (T-3888, T-3910, T-4041). A trip pays 2 perceived minutes at its first boarding and 2 at
+  its last alighting, on a train or a tram at any level, but not at a tram stop on the street;
+  nothing on a bus or ferry, or at a change.
+  One number for every place. Why it may not carry over: the depth of stations (Moscow's or Kyiv's
+  deep stations take minutes of escalator, a street-level light rail none), lifts and escalators. Check: station access times from a travel survey or an
+  operator's published entrance-to-platform times.
 
-- **Trams** (T-2926). A tram line is a rail line: it boards with no penalty (a bus pays 4 perceived
-  minutes), each tram section counts as three quarters of a rail car in seats, rated and crush loads,
+- **Trams** (T-2926). A tram line is a rail line: it boards with no penalty (as every line since T-3856), each tram section counts as three quarters of a rail car in seats, rated and crush loads,
   and a cell keeps at most 3 stops served only by tram lines among its 6 nearest stations, so a street of
   close stops does not crowd out the metro a short walk away. A stop a metro or rail line also serves is
-  an ordinary station. All three are one number for every place. Why they may not carry over: where
+  an ordinary station. All three are one number for every place, for commutes, everyday trips and the market
+  (longer trips, and commutes and outings across a zone line) alike (T-3909, T-3919). Why they may not carry over: where
   trams run in mixed traffic with long waits at signals or are unreliable, the missing boarding penalty
   makes them too attractive; where trams are the main mode (Melbourne, Zurich) a cap of 3 undercounts
   how many tram stops people choose among. Check: a city's tram boardings per route-km against its
@@ -694,7 +711,7 @@ notes/T-420.md has the tables.
   a high-speed line a third of the riders 1.0 did (notes/T-3310.md). Why it may not carry
   over: where high-speed rail is priced near conventional rail (Spain's Avlo and other low-cost
   services) the default overcharges. Check: a country's high-speed fare a km against its ordinary one.
-  **A line's own fare multiple** (T-3567, T-3578): 0 to 3, default 1, set in the line's panel. It times that
+  **A line's own fare multiple** (T-3567, T-3578, T-4253): 0 to 10, default 1, set in the line's panel (refused when its base fare times it is over US$1,000). It times that
   line's multiplier above (high-speed, bus, ferry, else 1) on the fare above the base, by the trip's km on the
   line, and it scales the base too: a trip pays one base, times the largest own multiple among the lines it
   rides (Anita, 2026-11-17: "if a person's ride uses that line at all it gets charged the higher base"); the
@@ -708,7 +725,9 @@ notes/T-420.md has the tables.
   cap of bases a boarding times its own multiple, and never below 0 (T-3578): a line at 0 takes no base, and no
   line's fares go below 0. Which line's multiple set a trip's base is not traced; the pool's network-wide
   shares stand in, as for the base itself.
-  Ferry lines take the player's Ferry multiplier and bus lines the Bus multiplier (T-3028) the same way (default 1.00, T-2195; "Ferries as lines" below).
+  Ferry lines take the player's Ferry multiplier (one per boat size, T-3892), bus lines the Bus multiplier (T-3028) and
+  BRT lines the BRT multiplier (T-3915) the same way (defaults 1.00, 0.80 and 1.00; Small boats 1.50; T-2195, T-3856;
+  "Ferries as lines" below).
   **Transfer fare** (T-1801): the player's, $0 by default, paid on each change of line except one
   inside a fare zone run (T-3784), times the
   country's scale and weighed at its `fare_w` like the curve; the regional market changes free. At
@@ -727,6 +746,16 @@ notes/T-420.md has the tables.
   are richer than the countryside), survey years differ by decades, and the trip rate by income
   within a country is taken from the one between countries. Check: a country's long-distance
   travel survey by income band.
+- **Which line riders take** (Anita 2026-11-22, T-4041). Where several lines go towards a
+  rider's stop, riders turn up at random; three quarters take whichever gets them there first
+  and a quarter the first train that comes (unless it is sure to arrive after the others would),
+  each line's wait uniform over its headway and independent of the others'; lines on one track and
+  stops with nowhere to pass are one evenly spaced service where their riders get off alike (T-4050:
+  two lines every 10 minutes wait 2.5 minutes, not 3.3; docs/demand-kernel.md 4). One rule for every
+  place. Why it may not carry over: elsewhere real timetables also space lines that share only a
+  platform or meet at a junction, and where riders check a live departure board or an app they
+  know the next train, which this rule assumes they act on. Check: the split between an express and a local on
+  a corridor with published line counts.
 - **Waiting and crowding penalties.** A wait counts as plain minutes, half the headway, with no
   weight (Anita, T-585), where the literature (mostly US and European) weighs a platform wait
   1.5-2.5 times a minute aboard and a long wait at home before a known departure less. The
@@ -756,8 +785,8 @@ notes/T-420.md has the tables.
   average extra wait for full trains, worked out per period with the boarding account's rule:
   arrivals peaking mid-period at the US busiest-hour factors, trains taking riders up to crush
   (240 a 20 m car, 150% of its rated 160, T-2186; a bus a third of a car, 80, T-2919), the extra wait in plain minutes like any wait (T-585) and
-  capped at 60 minutes. Riders left behind wait at their station: nobody changes onto the line
-  they left back towards the stop they came from, so nobody rides a full line the other way to
+  capped at 60 minutes. Riders left behind wait at their station: nobody changes onto a line
+  back towards the stop they came from (T-575, T-4064), so nobody rides a full line the other way to
   board upstream (Anita, T-575; a line passing a station twice may be changed onto there towards
   other stops, T-1268, and one looping back near itself across the bend, never back towards the
   stop walked from, T-3295), though
@@ -891,6 +920,22 @@ notes/T-420.md has the tables.
   people outside it, go to the neighbouring packs through `cross_everyday` (docs/zones.md 4a), so
   Wuhan's airport in the Huangpi zone takes its passengers from Wuhan. Unbuilt land and sea keep
   their share out (never handed to the built packs).
+- **Big airports reach farther** (T-3502, issue 6; everyday.rs `air_far`). An airport's O&D
+  passengers a year over 10M, kept between 1 and 3, multiply its 20 km decay and its 80 km reach,
+  the reach at most 150 km and faded over its last 40 km (today's 40-80 km at 10M and under): 20M
+  is 40 km and 150 km, 30M and over 60 km and 150 km. Its size is its terminal cells' outings (cells
+  within 4 km together) plus its sites' `outside_outings`, x 732; tier0's pack share and
+  `cross_everyday`'s draw take the same decay and reach (each site's `decay_m`, `reach_m`; a site
+  without them keeps 20 and 80 km), so trips from cities in other zones (Suzhou to Pudong) come
+  with the next airports step and cross_everyday; until then a pack holds only its own 80-150 km
+  (Seoul to Incheon, 50 km, is in the `seo` pack). Set on the CAA's 2023 survey of terminating
+  passengers by county and region against the rule on GHSL people (where a pack holds a band, the
+  game's share follows the kernel's: JFK 20.7% at 40-80 km against 20.6%): the share from 80-150 km comes out Heathrow
+  11% (published about 13%), Gatwick 11% (16%), Stansted 15% (17%), Manchester 18% (15%), and
+  Greater London's share Heathrow 52% (52%), Gatwick 50% (42%), Stansted 46% (47%). Why it may not
+  carry over: all of it is the UK, where few airports serve many people; the 10-30M ramp is
+  judgement, and Birmingham (12M, about 10% from 80-150 km) stays under it. Check: an airport
+  survey of where passengers start, outside the UK (Massport's Logan survey, Incheon's).
 - **Medical** (T-142, T-387; `enrich_medical.py`, numbers in `pipeline/hospital_beds.json`). OSM
   hospitals, clinics, doctors and dentists everywhere; a hospital draws 1,000 visits a year a bed.
   Beds are OSM's `beds` where tagged; else 0.588 x the square root of the site's floor area in m²
@@ -1001,10 +1046,20 @@ notes/T-420.md has the tables.
 
 - **Station merge and walking transfer distances** (100 m merge, 300 m walks). Fine for US
   stations; very large hubs (Shinjuku, Châtelet) have transfers over much longer underground walks.
+  A bus stop's walks reach 150 m (`network::BUS_WALK_M`, T-4079, Anita 2026-11-23: at 300 m a dense
+  bus network's connections looked "kinda silly / web-like"), against 300 m between stations.
+  A line's consecutive bus-only stops served by the same lines, within 500 m of each other, are one demand
+  station (`busmerge::MERGE_M`, T-4158, Anita 2026-11-24: "ok, lets do 500m"; 300 m in T-4094), for speed:
+  every figure is split back over the real stops. The lie: a ride between two stops of one group is lost, which
+  shows on short lines with close stops and on Auto lines (stops 400 m apart), about 1% of their riders.
   A trip may start with the same walk it may end with (to a station within 300 m or of its
   complex, at a walking transfer's cost, no change minutes or transfer fare; T-3718, Anita
   2026-11-18: "let trips start with walk"), so a commute's way home (its station pair reversed)
   can take its way out backwards, walk included, without a change its choice never saw.
+  Two stations the player kept apart (T-4048) are neither merged nor a walk unless something else (a passage, a
+  building, a third station) joins them into one complex again; the lie: riders could still walk the
+  street between them, and two stations on either side of the split that the distance rule did not link
+  (100-300 m apart) still are a walk.
 - **Complexes as transfer points** (T-161, with the player's links, T-197). Any two stations of a
   complex are a walking transfer however far apart, costed like every walk between stations:
   the distance between the platforms' centres (snapshot stations; within one demand station too,
@@ -1026,6 +1081,13 @@ notes/T-420.md has the tables.
   (Paris's Chatelet, Tokyo's Otemachi, Hong Kong's Central-Hong Kong walkway) have stairs, gates
   and crowds that slow them below 2 m/s, and riders dislike them more than their minutes say.
   Check: a few published passage times against the rule.
+- **Bus connections without a passage** (T-4079, Anita 2026-11-23: "raw connections lose 1
+  minute"). A change on foot touching a bus stop or a BRT station, through no passage, takes 1 real
+  minute more than its walk (`network::CONNECTION_MIN`, in the walk edge, so the walking rule counts it
+  too), so a passage there saves that minute; train-to-train walks are unchanged. A judgement figure,
+  the size of a station building's saving. Why it may not carry over: a kerbside change between two
+  bus stops can be quicker than a station's, with no stairs or gates. Check: none needed; it is the
+  player's to buy away.
 - **Changes inside a station building** (T-2220, Anita's yes, 2026-11-03: "changes inside it a
   little faster"; T-2276, 2026-11-03: "reduce to 1 minute instead of 2. also it should count as a
   waiting room"). At a station the player has drawn a building round, a change's fixed 2 perceived
@@ -1073,43 +1135,51 @@ notes/T-420.md has the tables.
   extra minutes weigh less. Check: night and late-evening rail shares on a real network with
   service ending early (a commuter line without evening trains) against the model's.
 - **Bus corridors** (T-1464, Anita's yes to the design, 2026-10-26; docs/demand-kernel.md step 2).
-  A home within 300 m of a bus route walks its distance to the route plus 100 m and rides at the bus's run time (T-2904: a hop takes the
-  car's time at 90% of its speed, never under 30 km/h for a bus lane, plus 28 s for the stop; about 19 km/h at
-  400 m stops in a dense centre, 22 in open country), on the network's fare curve, bus kilometres included. Every boarding of a bus, a change
-  from a train or another bus onto it included, costs 4 perceived minutes on top of the wait
-  (T-1576; unreliability, crowding at the stop, a stop not worth the wait for a short hop). Judgement
-  figures, not fitted; the 300 m and a 6 minute boarding cost (4 since T-3522) were chosen so a drawn route's riders per route-km
-  land in the range of busy real routes (notes/T-1466.md). Why they may not carry over: bus speeds
+  A home within 500 m of a bus route walks its distance to the route plus 100 m to the nearest of its stops, every stop
+  the line draws (T-3924, Anita: "if people are seeing bus stops the bus stops have to be real"; Auto's about every 400 m),
+  and rides at the bus's run time (T-2904: a hop takes the
+  car's time at 85% of its speed, never under 30 km/h for a bus lane, plus 28 s for the stop; about 19 km/h at
+  400 m stops in a dense centre, 22 in open country), on the network's fare curve, bus kilometres included. Boarding a
+  bus costs what boarding a train does, the wait alone (Anita, T-3856: buses should be viable for short trips; a
+  boarding cost of 6 perceived minutes from T-1576, 4 from T-3522, was dropped). Two things set a bus apart (Anita
+  2026-11-24, T-4224, to bring bus riders down a little): each minute aboard counts 1.1 perceived minutes against 1
+  on a train or tram (`network::BUS_RIDE_WEIGHT`, crowding on top), and its wait counts at least 2 minutes however
+  often it runs (`BUS_MIN_WAIT_MIN`; the line's headway counts as at least 4 minutes, buses bunch), BRT lines
+  included. Judgement
+  figures, not fitted: 300 m and the boarding cost were first chosen so a drawn route's riders per route-km
+  land in the range of busy real routes (notes/T-1466.md); T-3856 (Anita) dropped the boarding cost and doubled the
+  reach to 600 m so buses win short, thin trips (notes/T-3856.md); T-4224 took it to 500 m (notes/T-4224.md). Why they may not carry over: bus speeds
   run from about 10 km/h in dense Asian and African centres to 25-30 in North American suburbs, and
   the model gives every dense centre a bus lane's speed (Seoul's median lanes, Anita 2026-11-09), so
   buses where traffic holds them up in reality are faster here than real ones;
   where buses are informal or fares flat and separate (minibus taxis, many Latin American cities),
-  the one fare curve and the free change to rail overstate the feeder; a 300 m corridor is short
-  where blocks are huge or long where people walk further to a bus (low car ownership). Check: a
+  the one fare curve and the free change to rail overstate the feeder; a 500 m corridor is long
+  where people with cars will not walk that far to a bus, and short where blocks are huge. Check: a
   city's bus ridership per route-km against the model's on a similar drawn network.
 - **Ferries as lines** (T-2195, design notes/T-2177.md 3.6; docs/demand-kernel.md step 4). A ferry
   line is a line like any other: its ports are stations walked to as any station, the minutes aboard
-  are the boats' run (45 km/h in open water, 10 in narrow channels, 0.15 m/s² at each port), the
-  wait half the headway, a change to or from it a change like any other, and no boarding cost (a
-  ferry is boarded from a waiting room, as a train is). A boat holds two train cars (480 at crush).
-  Its kilometres pay the one fare curve, the part above the base times the player's Ferry multiple
-  (1.00 by default), and its trips are the network's. One rule everywhere, no constant. Why it may not
+  are the boats' run (45 km/h in open water, a Small boat 65, 10 in narrow channels, 0.15 m/s² at each
+  port), the wait half the headway, a change to or from it a change like any other, and no boarding cost, as
+  for any line. A boat holds its size's train cars (T-3892: Small 1,
+  Medium 2, Large 8; 240, 480 and 1,920 at crush). Its kilometres pay the one fare curve, the part above the
+  base times the player's ferry multiple for its boat size (Small 1.50, Medium and Large 1.00 by default), and
+  its trips are the network's. One rule everywhere, no constant. Why it may not
   carry over: real ferries are priced every which way (Staten Island's is free, NYC Ferry's and
   Sydney's apart from the metro, Istanbul's the metro's), so one curve and one multiple stand for all
   of them; a real boat holds 150 to 4,500 riders; demand's walks over water (three times a metre on
   land, standing for small ferries and bikes) stay, so a water crossing has its walk beside the
   player's ferry. Check: a drawn harbour ferry's weekday riders against the real one's at a similar
   headway (Staten Island about 70,000 a weekday before 2020 at a boat every 15-30 minutes).
-- **Ferry fans** (T-2196, Anita 2026-11-03; docs/demand-mode.md "Ferry fans"). A tenth of visits
-  and attractions trips (not errands, commutes, school, university, medical or airports) count each
-  minute aboard a ferry at 0.1; everything else in their choice is anyone's. One share, one weight,
-  no country constant. Why it holds: harbour ferries carry visitors and day-trippers beside their
+- **Ferry fans** (T-2196, Anita 2026-11-03 and 2026-11-20, T-3892; docs/demand-mode.md "Ferry fans"). 15%
+  of every everyday purpose's trips, 7.5% of airport and medical trips and of commutes (not trips between
+  zones), count each minute aboard a ferry at 0.1; everything else in their choice is anyone's. A share per
+  purpose, one weight, no country constant. Why it holds: harbour ferries carry visitors and day-trippers beside their
   commuters wherever they run (the Staten Island ferry's tourists, Sydney's Manly ferry, Istanbul's
   Bosphorus ferries, Hong Kong's Star Ferry), and the ride is the outing as much as the way there.
   Why it may not carry over: where a ferry is a plain commuter crossing with nothing to see (a short
   river shuttle) the fans overstate its weekend riders; a sightseeing cruise that goes nowhere is no
   trip at all here; a long scenic crossing could draw fans past a direct train beside it, bounded by
-  the tenth. Check: a harbour ferry's Sunday riders against its weekday's, where the operator
+  the share. Check: a harbour ferry's Sunday riders against its weekday's, where the operator
   publishes both.
 
 ## Intercity
@@ -1174,8 +1244,11 @@ notes/T-420.md has the tables.
   need booking days ahead, or run once a day, a 30 minute cap undersells the cost of a sparse
   timetable; where trains are late often, arriving early costs more. Check: rail's share on
   corridors served every 2 hours or less often against published shares.
-- **No car between landmasses** (T-377, T-375's fixed links). Far pairs on two landmasses fly
-  (T-378); near ones (under 250 km) keep their trips fixed; a ferry is no link.
+- **No car between landmasses** (T-377, T-375's fixed links). Far pairs on two landmasses whose
+  ends both have airports fly (T-378); every other pair on two landmasses has the player's network
+  as its only way, held by the islands' rule (above: all ride up to 3 times a drive over a bridge
+  that is not there, none from 4), the rest no way serves; their commutes and outings across have
+  no car and no walkers either (T-2216). A ferry is no link.
 - **Air door to door** (T-378, docs/regional.md 5.1). Between far places (250 km and more) that both
   have airports: drives to the airports, 135 minutes there for both ends together (90 before departure and 45 after landing, Monmousseau et al. 2021; T-1564, Anita 2026-10-27), 25 minutes
   until the flight (its frequency unmodelled: rail's planned first wait at a flight every 2 hours,

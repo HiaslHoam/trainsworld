@@ -14,14 +14,15 @@ use super::boarding::Boarding;
 use super::bridge;
 use super::cost::{BlockIndex, ClassGrid, GeoMask, MaskSet, NoWater, RunMask, TransformedMask, UnionMask, WaterMask, WorldWater};
 use super::frame::FrameKind;
-use super::geom::{self, design_radii, GeomIssue, Pi};
-use super::net::{CrossKind, EdgeData, GroupLook, Issue, LineData, LoopKind, Network, NodeData, StationData, Weekend, SPLIT_ROOM};
+use super::geom::{self, design_radii, GeomIssue, Pi, Ramps};
+use super::net::{CrossKind, EdgeData, GroupLook, Issue, OuterGroup, LineData, LoopKind, Network, NodeData, PathTree, StationData, Weekend, SPLIT_ROOM};
 use super::params::*;
 use super::profile;
 use super::roads::{self, RoadTile, Roads};
 use super::save;
 use super::streets::StreetGrid;
 use super::world::{auto_trains, ChargeError, EditResult, Op, TrackWorld};
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -39,6 +40,18 @@ fn built_days(days: &[u32]) -> Vec<i32> {
 pub struct TrackApi {
     w: TrackWorld,
     last: Option<EditResult>,
+    /// T-4113: what the edits since `take_touched` touched
+    touched: touched::Touched,
+    /// T-4299: the money a state reads, kept per record (`wasm/kept.rs`)
+    kept: kept::Kept,
+    /// T-4249: an edit since `take_service_moved` rebuilt, rescheduled or re-timed some line's service
+    service_moved: bool,
+    /// T-4113: each line's stamp as `take_changed_lines` last took it (`TrackApi::stamped`)
+    stamps: Vec<Option<u64>>,
+    stamps_off: bool,
+    /// T-4299: the last stamps worked out for the noted lines (`peek_changed_lines`), at the kept money's model state:
+    /// `take_changed_lines` takes them again where nothing moved since (the edit's patch peeks, its state takes)
+    stamps_peeked: Option<(u64, Vec<u32>, (Vec<u32>, Vec<(u32, Option<u64>)>))>,
     issues: Vec<Issue>,
     /// Set when the last refusal was for money: (need, have).
     money_short: Option<(f64, f64)>,
@@ -60,6 +73,8 @@ pub struct TrackApi {
     route_legs: Vec<Vec<Pi>>,
     /// T-3168: the last preview's crossing legs' vertex rows (`preview_leg_curves`).
     preview_leg_rows: Vec<f64>,
+    /// T-3027: the last route or edge preview's ramps slower than the track's cap (`preview_ramp_labels`).
+    preview_ramps: Vec<f64>,
     /// T-3092: how many junctions of the last route asked about fell back to flat for want of room.
     flyover_fell_back: u32,
     /// T-656: the last route's alignment once bridged over water (what is built and drawn), else
@@ -73,6 +88,10 @@ pub struct TrackApi {
     route_tangent: bool,
     /// T-817: the auto radius cap of the corners the drawing tool makes, ground m (`set_design_speed`).
     route_cap: f64,
+    /// T-3027: the target speed itself, km/h (`set_design_speed`): it sizes the ramps drawn.
+    route_kmh: f64,
+    /// T-3027: the ramp per level the route being laid out (or the last one) aims for, m (`route_op`).
+    route_ramp_m: u16,
     /// T-3169: the radius a real flyover's crossing leg aims for at every curve, ground m
     /// (`set_flyover_speed`).
     flyover_r: f64,
@@ -89,6 +108,13 @@ pub struct TrackApi {
     /// T-3713: while a route is laid out again, a bare track end it would have to turn back to meet is
     /// met as a branch 5 m in instead (`route_op`).
     bare_slide: bool,
+    /// T-4185: while on, `run` makes each edit part of the player's edit before it (`join_edit`).
+    join: bool,
+    /// T-4272: stations placed and track deleted on the map are answered from what they touch (`run_answered`); off,
+    /// every edit goes the whole way, as before (tests compare the two)
+    answer_first: bool,
+    /// T-4272: the lines that owed services, once worked out, moved for demand, since `take_settled_demand`
+    settled_demand: Vec<u32>,
     /// T-3137: the points the next route's ends join double track nearest (`set_route_join`), and
     /// while one is laid out (`route_op`) the ones it uses; NaN for the nearer track.
     route_join: Option<[f64; 4]>,
@@ -109,6 +135,11 @@ pub struct TrackApi {
     ramp_found: bool,
     /// The ramp tried had no room.
     ramp_failed: bool,
+    /// T-3027: the route being laid out changes level (a ramp, a bridge, a ramp over track), so a
+    /// shorter ramp might fit where this one did not (`route_op`).
+    route_levels: bool,
+    /// T-3027: this is the last ramp length `route_op` tries: a ramp over track may give up for a flat crossing.
+    ramp_last: bool,
     /// The last tangent route's circle: centre x, y and ground radius, else empty.
     route_arc: Vec<f64>,
     /// The end node of the last route asked about (new or existing).
@@ -126,6 +157,8 @@ pub struct TrackApi {
     route_junctions: Vec<(u32, [f64; 2])>,
     /// What the last station trial added to the blueprint, US$M (`station_cost`).
     station_cost: f64,
+    /// T-4214: the station nodes the last station edit placed (`last_stations`).
+    last_stations: Vec<u32>,
     /// The building the last `add_building` made (`u32::MAX` if none) and what the last add or
     /// reshape paid, US$M (T-2217).
     building_last: (u32, f64),
@@ -154,6 +187,10 @@ pub struct TrackApi {
     link_charge: f64,
     /// The node of the port the last `add_port` added (T-2193), `u32::MAX` if refused.
     last_port: u32,
+    /// T-3378: the node the last `add_brt_station` added, `u32::MAX` if it was refused.
+    last_brt_station: u32,
+    /// T-4080: the kept stop the last `name_keep` or `connect_keep` left (`last_keep`).
+    last_keep: u32,
     /// T-2669: per line id, its running cost over the world price list (its countries' prices,
     /// `set_line_run_factors`); 1 for a line not listed. Never saved: the app sends it.
     run_factor: Vec<f64>,
@@ -245,10 +282,15 @@ fn pack_mask_in(frame: super::frame::Frame, mask: &Arc<RunMask>, lon: f64, lat: 
 /// Cars the running lines need: each line's busiest schedule's trains times its cars (T-028).
 /// Ordinary cars, then high-speed ones (T-817), then buses (T-1464), then boats (T-2193), then trams (T-2926).
 fn cars_needed(w: &TrackWorld) -> [u32; FLEETS] {
+    cars_needed_with(w, &mut None)
+}
+
+/// `cars_needed` with the track limits the weekend counts read shared through `most` (T-4299).
+fn cars_needed_with(w: &TrackWorld, most: &mut lines::Limits) -> [u32; FLEETS] {
     let mut out = [0; FLEETS];
     // T-3521: a train runs on whichever kind of day needs the most at any level
     let mut weekend = vec![0u32; w.svc.lines.len()];
-    for (l, c) in w.weekend_own() {
+    for (l, c) in w.weekend_own_in(most) {
         // (T-3542: at the places its rows use)
         let used = ROW_PLACES[w.net.rows(l) - ROWS_MIN];
         if let Some(x) = weekend.get_mut(l) { *x = used.iter().map(|&k| c[k]).max().unwrap_or(0); }
@@ -262,16 +304,20 @@ fn cars_needed(w: &TrackWorld) -> [u32; FLEETS] {
     out
 }
 
-/// The fleets: ordinary cars, high-speed cars, buses, boats, trams.
-const FLEETS: usize = 5;
+/// The fleets: ordinary cars, high-speed cars, buses, Medium boats, trams, Small boats, Large boats
+/// (T-3892, `ferry::Boat::fleet`).
+const FLEETS: usize = 7;
+/// The boat fleets, Small, Medium and Large.
+const BOAT_FLEETS: [usize; 3] = [5, 3, 6];
 
-/// Which fleet a line's trains come from: 0 ordinary cars, 1 high-speed cars, 2 buses, 3 boats, 4 trams.
+/// Which fleet a line's trains come from: 0 ordinary cars, 1 high-speed cars, 2 buses, 3 Medium boats,
+/// 4 trams, 5 Small boats, 6 Large boats.
 fn fleet_kind(n: &Network, l: usize) -> usize {
-    if n.line_bus[l].is_some() { 2 } else if n.line_ferry[l].is_some() { 3 } else if n.line_tram(l as u32) { 4 } else { n.line_fast[l] as usize }
+    if n.line_bus[l].is_some() { 2 } else if let Some(r) = n.line_ferry[l].as_ref() { r.boat.fleet() } else if n.line_tram(l as u32) { 4 } else { n.line_fast[l] as usize }
 }
 
 /// Price of a car of each kind (a bus or a boat counting as one), US$M.
-const CAR_PRICES: [f64; FLEETS] = [CAR_PRICE, HS_CAR_PRICE, BUS_PRICE, BOAT_PRICE, TRAM_CAR_PRICE];
+const CAR_PRICES: [f64; FLEETS] = [CAR_PRICE, HS_CAR_PRICE, BUS_PRICE, BOAT_PRICE, TRAM_CAR_PRICE, SMALL_BOAT_PRICE, LARGE_BOAT_PRICE];
 
 /// A constructed edge's upkeep a game day, US$M; None for blueprint, and for crossovers, which cost
 /// nothing on top of their track (T-867).
@@ -298,11 +344,23 @@ fn upkept_port(n: &Network, i: usize) -> bool {
 fn port_upkeep() -> f64 {
     UPKEEP_PORT * ECONOMY / 1e6
 }
-/// A constructed bus route's upkeep a game day, US$M; None for a planned one (T-1464).
-fn bus_upkeep(n: &Network, l: u32) -> Option<f64> {
-    n.line_bus.get(l as usize)?.as_ref().filter(|r| r.built && n.line_ok(l)).map(|_| n.bus_road_m(l) / 1000.0 * UPKEEP_BUS_KM * ECONOMY / 1e6)
+/// A constructed bus route's upkeep a game day, US$M, a BRT one's lanes included (T-3907); None for a
+/// planned one (T-1464). `lanes`: each line's part of the lanes' upkeep, road metres (`Network::brt_upkeep_m`).
+fn bus_upkeep(n: &Network, l: u32, lanes: &[f64]) -> Option<f64> {
+    bus_upkeep_with(n, l, n.bus_road_m(l), lanes)
+}
+/// `bus_upkeep` with the route's road metres `road` (`Network::bus_road_m`) known (T-4299).
+fn bus_upkeep_with(n: &Network, l: u32, road: f64, lanes: &[f64]) -> Option<f64> {
+    n.line_bus.get(l as usize)?.as_ref().filter(|r| r.built && n.line_ok(l)).map(|_| {
+        // T-3907: a BRT route's road in town at street tram track's rate; T-3378: a lane two lines share, half each
+        let town = lanes.get(l as usize).copied().unwrap_or(0.0);
+        ((road - town) * UPKEEP_BUS_KM + town * UPKEEP_BRT_KM) / 1000.0 * ECONOMY / 1e6
+    })
 }
 fn station_upkeep(n: &Network, i: usize) -> f64 {
+    if n.node_road[i].is_some() {
+        return UPKEEP_BRT_STATION * ECONOMY / 1e6;
+    }
     let share = if n.one_platform(i as u32) { UPKEEP_ONE_PLATFORM_SHARE } else { 1.0 };
     n.node_kind(i as u32).spec().station_upkeep.unwrap_or_else(|| super::cost::station_upkeep(n.node_level[i]) * share) * ECONOMY / 1e6
 }
@@ -366,6 +424,12 @@ impl TrackApi {
         TrackApi {
             w: TrackWorld::new(Network::new(origin_lon, origin_lat, right_hand)),
             last: None,
+            touched: Default::default(),
+            kept: Default::default(),
+            service_moved: true,
+            stamps: vec![],
+            stamps_off: false,
+            stamps_peeked: None,
             issues: vec![],
             money_short: None,
             cash: 6000.0,
@@ -376,12 +440,15 @@ impl TrackApi {
             route_express: vec![],
             route_legs: vec![],
             preview_leg_rows: vec![],
+            preview_ramps: vec![],
             flyover_fell_back: 0,
             route_bridged: vec![],
             bridge_refused: false,
             bridge_short: Issue::BridgeNoRoom,
             route_tangent: false,
             route_cap: R_CAP,
+            route_kmh: DESIGN_SPEEDS[0],
+            route_ramp_m: RAMP_PER_LEVEL as u16,
             flyover_r: design_radius(FLYOVER_KMH),
             route_hsr: false,
             route_kind: TrackKind::Regular,
@@ -389,6 +456,7 @@ impl TrackApi {
             route_ramp: false,
             route_beside: None,
             bare_slide: false,
+            join: false,
             route_join: None,
             station_one: None,
             join_at: [f64::NAN; 4],
@@ -399,6 +467,8 @@ impl TrackApi {
             ramp_try: Ramp::Flat,
             ramp_found: false,
             ramp_failed: false,
+            route_levels: false,
+            ramp_last: true,
             route_arc: vec![],
             route_end: u32::MAX,
             preview_speeds: vec![],
@@ -407,6 +477,7 @@ impl TrackApi {
             preview_marks: vec![],
             route_junctions: vec![],
             station_cost: 0.0,
+            last_stations: vec![],
             building_last: (u32::MAX, 0.0),
             rasters: vec![],
             world_water: None,
@@ -419,10 +490,14 @@ impl TrackApi {
             skipped: 0,
             link_charge: 0.0,
             last_port: u32::MAX,
+            last_brt_station: u32::MAX,
+            last_keep: u32::MAX,
             run_factor: vec![],
             load_level: save::LEVEL,
             bind_new: true,
             old_names: false,
+            answer_first: true,
+            settled_demand: vec![],
         }
     }
 
@@ -480,6 +555,10 @@ impl TrackApi {
     pub fn line_periods(&self, line: u32, day: u32) -> Vec<f64> {
         self.boarding.line_periods(&self.w.svc, line as usize, day as usize)
     }
+    /// T-4149: `line_periods` worked out with nothing kept (`Boarding::line_periods_whole`), for `?patch=check`.
+    pub fn line_periods_whole(&self, line: u32, day: u32) -> Vec<f64> {
+        self.boarding.line_periods_whole(&self.w.svc, line as usize, day as usize)
+    }
     /// Every line's day so far at game time `t` (T-293, `Boarding::today` has the layout).
     pub fn today(&self, t: f64) -> Vec<f64> {
         self.boarding.today(&self.w.svc, t)
@@ -487,6 +566,10 @@ impl TrackApi {
     /// Every line's past 24 hours at game time `t` (T-446, `Boarding::past_day`).
     pub fn past_day(&self, t: f64) -> Vec<f64> {
         self.boarding.past_day(&self.w.svc, t)
+    }
+    /// T-4149: `past_day` with no line's block kept from an earlier read (`Boarding::past_day_whole`), for `?patch=check`.
+    pub fn past_day_whole(&self, t: f64) -> Vec<f64> {
+        self.boarding.past_day_whole(&self.w.svc, t)
     }
     /// Forget the riders (a game was loaded: its demand comes later).
     pub fn clear_riders(&mut self) {
@@ -504,6 +587,17 @@ impl TrackApi {
     /// clock worker steps through new riders this way between messages (T-164).
     pub fn boarding_step(&mut self, max_lines: u32) -> bool {
         self.boarding.ensure_some(&self.w.net, &self.w.svc, max_lines as usize)
+    }
+    /// T-4240: `boarding_hour`, bringing up to date only the accounts of lines whose service changed (an edit's,
+    /// `Boarding::hour_kept`): a line out of date for new riders alone gives its last loads until `boarding_step`
+    /// reaches it, so an edit's trips never wait for every line's account after new riders.
+    pub fn boarding_hour_kept(&mut self, epoch: f64) -> Vec<f32> {
+        self.boarding.hour_kept(&self.w.net, &self.w.svc, epoch)
+    }
+    /// T-4240: `boarding_step` for the lines whose service changed since their account (an edit's), leaving those
+    /// out of date for new riders alone; true if more such lines are left.
+    pub fn boarding_step_service(&mut self, max_lines: u32) -> bool {
+        self.boarding.ensure_service_some(&self.w.net, &self.w.svc, max_lines as usize)
     }
     /// Lines whose account was worked out again since the last call.
     pub fn boarding_redone(&mut self) -> u32 {
@@ -527,6 +621,8 @@ impl TrackApi {
         net.roads = self.w.net.roads.clone();
         net.streets = self.w.net.streets.clone();
         self.w = TrackWorld::new(net);
+        self.touched.everything();
+        self.kept.everything();
         self.rebuild_water();
         true
     }
@@ -677,13 +773,20 @@ impl TrackApi {
     /// share of the car's street speed where zones say so, and the bus lines are timed again. The
     /// arrays are the pack's (`pop`, `jobs`, `zone` per cell; `zone_gx`, `zone_gy`, `zone_size`
     /// (or none), `zone_cells9` per zone), its grid from `gravity` in the header, and its origin.
-    /// False if they do not fit each other.
+    /// -1 if they do not fit each other, else how many bus lines were timed again: T-4155, only those whose route
+    /// meets the new speeds (all of them with the first speeds, which every bus samples from then on).
     #[allow(clippy::too_many_arguments)]
-    pub fn add_pack_streets(&mut self, zone_m: f64, x0: f64, y0: f64, w: u32, h: u32, pop: &[f32], jobs: &[f32], zone: &[u32], gx: &[u16], gy: &[u16], size: &[u8], cells9: &[u32], pack_lon: f64, pack_lat: f64) -> bool {
-        let Some(g) = StreetGrid::from_zones(zone_m, x0, y0, w, h, pop, jobs, zone, gx, gy, size, cells9, pack_lon, pack_lat) else { return false };
+    pub fn add_pack_streets(&mut self, zone_m: f64, x0: f64, y0: f64, w: u32, h: u32, pop: &[f32], jobs: &[f32], zone: &[u32], gx: &[u16], gy: &[u16], size: &[u8], cells9: &[u32], pack_lon: f64, pack_lat: f64) -> i32 {
+        let Some(g) = StreetGrid::from_zones(zone_m, x0, y0, w, h, pop, jobs, zone, gx, gy, size, cells9, pack_lon, pack_lat) else { return -1 };
+        let area = (!self.w.net.streets.is_empty()).then(|| g.lonlat_box());
         self.w.net.streets.grids.push(Arc::new(g));
-        self.w.rework_buses();
-        true
+        self.w.rework_buses(area) as i32
+    }
+
+    /// T-3913: the in-town squares of the street speeds last added (`add_pack_streets`), as polygons for the bus tool's
+    /// road hint (`streets::StreetGrid::town_outline` has the layout).
+    pub fn last_town_outline(&self) -> Vec<f64> {
+        self.w.net.streets.last_town_outline()
     }
 
     /// Metres of the last route or edge preview in each terrain class where it is charged (flat,
@@ -773,6 +876,8 @@ impl TrackApi {
                     }
                 }
                 self.w = TrackWorld::new(net);
+                self.touched.everything();
+                self.kept.everything();
                 self.old_names = level <= save::OLD_BOUND_NAMES;
                 if level <= save::OLD_STATION_WAYS && self.w.net.pin_station_runs() {
                     self.w.reload();
@@ -786,6 +891,15 @@ impl TrackApi {
                 // again with them
                 if self.w.allocate_unallocated() && water {
                     self.w.reload();
+                }
+                // T-4080: the kept bus stops no bus stop took are forgotten; none holds a stop, so nothing moves
+                if self.w.net.keep_ids().next().is_some() {
+                    let taken: Vec<u32> = self.w.svc.lines.iter().filter_map(|l| l.bus.as_ref()).flat_map(|p| p.stops.iter().filter_map(|s| s.keep)).collect();
+                    let left = self.w.net.drop_keeps_except(&taken);
+                    // a bare one held a stop: its line's stops are placed again without it
+                    if !left.is_empty() {
+                        self.w.reload();
+                    }
                 }
                 // a save made while trains changed over loads with them where they were (T-1071)
                 if let Some((e, phases, wide, hours)) = eras {
@@ -832,6 +946,19 @@ impl TrackApi {
                 for p in net.pis.get(net.edge_pis[e]) {
                     out.extend([p.x, p.y]);
                 }
+            }
+        }
+        out
+    }
+    /// T-4193: a save's bus routes' points, x, y flat, read without deriving it, as `bus_route` gives them once loaded:
+    /// the clock worker puts the street speeds they meet in before the one real load, so it times its buses on them
+    /// and settles once. Empty if it does not decode or has no bus line.
+    pub fn save_bus_points(bytes: &[u8]) -> Vec<f64> {
+        let Ok(net) = save::decode(split_eras(bytes).0) else { return vec![] };
+        let mut out = vec![];
+        for l in net.bus_lines() {
+            if let Some(r) = &net.line_bus[l as usize] {
+                out.extend(r.points.iter().flat_map(|p| [p[0], p[1]]));
             }
         }
         out
@@ -900,11 +1027,14 @@ mod service;
 mod upgrades;
 mod related;
 mod bus;
+mod keeps;
 mod ferry;
 mod buildings;
 mod twin;
 mod onetrack;
 mod legs;
+mod touched;
+mod kept;
 
 /// What buying the cars the running lines need beyond `fleet` costs, US$M.
 fn trains_to_buy(w: &TrackWorld, fleet: [u32; FLEETS]) -> f64 {
@@ -965,13 +1095,116 @@ fn vertex_rows(f: &geom::Fit, verts: &[Pi], out: &mut Vec<f64>, cap: f64) {
     for (i, v) in verts.iter().enumerate() {
         let rad = f.radius.get(i).copied().unwrap_or(0.0);
         let (x, y) = if rad > 0.0 && !f.pieces.is_empty() { let (x, y, _) = geom::pos_at(&f.pieces, f.vert_s[i]); (x, y) } else { (v.x, v.y) };
-        out.extend([x, y, rad, if rad > 0.0 { (A_LAT * rad).sqrt().min(cap) * 3.6 } else { cap * 3.6 }]);
+        out.extend([x, y, rad, vertex_kmh(f, i, cap)]);
     }
 }
 
-/// Hops already searched while trying stops (T-237): `(from, to, side arrived on at from, 2 for
-/// none)` to `Network::find_path`'s answer. Valid for one state of the network.
-type HopMemo = std::collections::HashMap<(u32, u32, u8, u8), Option<(Vec<u32>, u8)>>;
+/// The speed limit of vertex `i`'s curve in fit `f`, km/h, up to `cap` (m/s): the cap where it has none
+/// or (T-3883) one too slight to limit speed (`MIN_TURN`), as trains run it.
+fn vertex_kmh(f: &geom::Fit, i: usize, cap: f64) -> f64 {
+    let rad = f.radius.get(i).copied().unwrap_or(0.0);
+    let slight = f.pieces.iter().zip(&f.piece_at_vertex).any(|(p, &at)| at as usize == i && p.k != 0.0 && p.turn() < MIN_TURN);
+    if rad > 0.0 && !slight { (A_LAT * rad).sqrt().min(cap) * 3.6 } else { cap * 3.6 }
+}
+
+/// Hops already searched while trying stops (T-237): `(from, to, side arrived on at from, want
+/// arrival side at to, tram)` to `Network::find_path_side`'s answer. Valid for one state of the
+/// network. `tram`: the stops tried are a tram line's even where they hold no tram stop themselves
+/// (part of the line's stops, T-3889).
+#[derive(Default)]
+pub(super) struct HopMemo {
+    hops: HashMap<HopKey, Option<(Vec<u32>, u8)>>,
+    tram: bool,
+    searches: Option<StopSearches>,
+}
+
+type HopKey = (u32, u32, Option<u8>, Option<u8>, bool);
+type SearchKey = (u32, Option<u8>, bool);
+
+/// T-4255: cap retained `PathTree` arrays during a stop-marker scan so track-worker WASM linear
+/// memory stays within the edit-speed memory budget on small devices (8 MiB vs PR 29's 32 MiB).
+const STOP_TREE_BUDGET: usize = 8 * 1024 * 1024;
+
+/// A marker scan asks many destinations of the same origin. Keep those trees for the
+/// line's stops across candidates, and the current candidate's trees only while it is tried.
+struct StopSearches {
+    stops: HashSet<u32>,
+    line: HashMap<SearchKey, PathTree>,
+    candidate: u32,
+    local: HashMap<SearchKey, PathTree>,
+    line_limit: usize,
+}
+
+impl StopSearches {
+    fn find(&mut self, net: &Network, (from, to, arrived, want, tram): HopKey) -> Option<(Vec<u32>, u8)> {
+        let key = (from, arrived, tram);
+        if let Some(tree) = self.line.get(&key) {
+            return tree.path(to, want);
+        }
+        if from == self.candidate {
+            return self.local.entry(key).or_insert_with(|| net.path_tree(from, arrived, tram)).path(to, want);
+        }
+        if self.line.len() < self.line_limit && self.stops.contains(&from) {
+            let tree = net.path_tree(from, arrived, tram);
+            let path = tree.path(to, want);
+            self.line.insert(key, tree);
+            return path;
+        }
+        net.find_path_side(from, to, arrived, want, tram)
+    }
+}
+
+impl HopMemo {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    /// For a tram line's stops (`tram`) or a train line's.
+    pub(super) fn of(tram: bool) -> Self {
+        Self { tram, ..Self::default() }
+    }
+
+    fn for_stop_scan(net: &Network, stops: &[u32]) -> Self {
+        Self::for_stop_scan_budget(net, stops, STOP_TREE_BUDGET)
+    }
+
+    fn for_stop_scan_budget(net: &Network, stops: &[u32], budget: usize) -> Self {
+        // Allow for the candidate's six combinations of arrival side and tram access.
+        const LOCAL_TREES: usize = 6;
+        let bytes_per_tree = (2 * net.edge_count() + 3 * net.node_count()) * std::mem::size_of::<u32>();
+        let line_limit = (budget / bytes_per_tree.max(1)).saturating_sub(LOCAL_TREES);
+        let searches = (stops.len() > 2 && line_limit > 0).then(|| StopSearches {
+            stops: stops.iter().copied().collect(),
+            line: HashMap::new(),
+            candidate: u32::MAX,
+            local: HashMap::new(),
+            line_limit,
+        });
+        Self { searches, ..Self::default() }
+    }
+
+    fn try_station(&mut self, station: u32) {
+        if let Some(searches) = self.searches.as_mut() {
+            searches.candidate = station;
+            searches.local.clear();
+        }
+    }
+
+    fn hop(&mut self, net: &Network, key: HopKey) -> Option<&(Vec<u32>, u8)> {
+        let searches = &mut self.searches;
+        self.hops.entry(key).or_insert_with(|| {
+            if let Some(searches) = searches {
+                searches.find(net, key)
+            } else {
+                let (from, to, arrived, want, tram) = key;
+                net.find_path_side(from, to, arrived, want, tram)
+            }
+        }).as_ref()
+    }
+    /// Whether `stops` route as a tram line's.
+    fn tram_for(&self, net: &Network, stops: &[u32]) -> bool {
+        self.tram || net.stops_tram(stops)
+    }
+}
 
 /// `Network::route`, with each hop's search kept in `memo`: the same answer, but trying a stop in
 /// every slot searches each hop once. A loop's closing hop takes the side that carries on round
@@ -980,19 +1213,31 @@ fn route_memo(net: &Network, stops: &[u32], memo: &mut HopMemo, ones: &[(u32, u8
     if stops.iter().any(|&s| !net.node_ok(s) || net.node_platform[s as usize] == 0) {
         return None;
     }
-    if let Some(p) = net.route_legs(stops, ones) {
+    let tram = memo.tram_for(net, stops);
+    if let Some(p) = net.route_legs_with(stops, ones, |s| route_plain_memo(net, s, memo, tram)) {
         return Some(p);
     }
+    route_plain_memo(net, stops, memo, tram)
+}
+
+fn route_plain_memo(net: &Network, stops: &[u32], memo: &mut HopMemo, tram: bool) -> Option<Vec<u32>> {
     let mut path = vec![];
     let mut side = None;
     let closes = stops.len() >= 3 && stops[0] == stops[stops.len() - 1];
     for (k, w) in stops.windows(2).enumerate() {
         let want = if closes && k + 2 == stops.len() { net.carry_on_side(&path) } else { None };
-        let found = |memo: &mut HopMemo, x: Option<u8>| memo.entry((w[0], w[1], side.unwrap_or(2), x.unwrap_or(2))).or_insert_with(|| net.find_path_side(w[0], w[1], side, x)).is_some();
-        let key = |x: Option<u8>| (w[0], w[1], side.unwrap_or(2), x.unwrap_or(2));
-        let x = if want.is_some() && found(memo, want) && (!found(memo, None) || net.carry_worth(&memo[&key(want)].as_ref().unwrap().0, &memo[&key(None)].as_ref().unwrap().0)) { want } else { None };
-        found(memo, x);
-        let (p, s) = memo[&(w[0], w[1], side.unwrap_or(2), x.unwrap_or(2))].as_ref()?;
+        let key = |want| (w[0], w[1], side, want, tram);
+        let hop = if want.is_some() {
+            memo.hop(net, key(want));
+            memo.hop(net, key(None));
+            match (memo.hops[&key(want)].as_ref(), memo.hops[&key(None)].as_ref()) {
+                (Some(carry), Some(plain)) if net.carry_worth(&path, &carry.0, &plain.0) => Some(carry),
+                (carry, plain) => plain.or(carry),
+            }
+        } else {
+            memo.hop(net, key(None))
+        };
+        let (p, s) = hop?;
         path.extend_from_slice(p);
         side = Some(*s);
     }
@@ -1064,7 +1309,7 @@ fn turn_last(net: &Network, line: u32, stops: &[u32], path: &[u32], memo: &mut H
     }
     let old = round_guess(net, line, stops, path);
     let nodes = nodes_of(net, path);
-    let (_, k) = net.loop_back(path, true, nodes.len(), old + turn_allowance(old))?;
+    let (_, k) = net.loop_back(path, true, nodes.len(), old + turn_allowance(old), net.line_tram(line))?;
     let at = net.match_run(&nodes, stops, &net.stop_reversals(path), net.line_ones(line), path)?.0;
     let branch = (0..n).rev().find(|&i| at[i] <= k)?;
     let mut new = stops.to_vec();
@@ -1079,7 +1324,7 @@ fn turn_first(net: &Network, line: u32, stops: &[u32], path: &[u32], memo: &mut 
     let nodes = nodes_of(net, path);
     let at = net.match_run(&nodes, stops, &net.stop_reversals(path), &[], path)?.0;
     let old = round_guess(net, line, stops, path);
-    let (_, k) = net.loop_back(path, false, at[open_prefix(stops)], old + turn_allowance(old))?;
+    let (_, k) = net.loop_back(path, false, at[open_prefix(stops)], old + turn_allowance(old), net.line_tram(line))?;
     let mut new: Vec<u32> = (1..n).filter(|&i| at[i] > k).map(|i| stops[i]).collect();
     let &first = new.first()?;
     new.push(first);
@@ -1109,14 +1354,16 @@ fn route_plain_close(net: &Network, stops: &[u32], memo: &mut HopMemo) -> Option
     let mut path = route_memo(net, &stops[..n - 1], memo, &[])?;
     let &last = path.last()?;
     let side = net.port_side(last >> 1, 1 - (last & 1));
-    let hop = memo.entry((stops[n - 2], stops[n - 1], side.unwrap_or(2), 2)).or_insert_with(|| net.find_path_side(stops[n - 2], stops[n - 1], side, None));
-    path.extend_from_slice(&hop.as_ref()?.0);
+    let tram = memo.tram_for(net, stops);
+    let hop = memo.hop(net, (stops[n - 2], stops[n - 1], side, None, tram))?;
+    path.extend_from_slice(&hop.0);
     Some(path)
 }
 
 /// The turns a line's ends can take (T-3021): either end of an open line, or the first stop's end
 /// of a balloon. Bus and ferry lines take none.
 fn turns(net: &Network, line: u32, memo: &mut HopMemo) -> Vec<Turn> {
+    memo.tram |= net.line_tram(line);
     if !net.line_ok(line) || net.line_bus.get(line as usize).is_some_and(|b| b.is_some()) || net.line_ferry.get(line as usize).is_some_and(|f| f.is_some()) {
         return vec![];
     }
@@ -1149,6 +1396,7 @@ fn open_prefix(stops: &[u32]) -> usize {
 /// The stop of a balloon whose marker turns it back into the open line it was turned from, when
 /// turning that line gives this balloon again (T-3021).
 fn unturn_branch(net: &Network, line: u32, memo: &mut HopMemo) -> Option<u32> {
+    memo.tram |= net.line_tram(line);
     let stops = net.line_stops(line);
     if !closed(stops) || net.line_loop(line) != LoopKind::Balloon {
         return None;
@@ -1318,7 +1566,7 @@ fn straighten(net: &Network, stops: &[u32], path: &[u32], ones: &[(u32, u8)]) ->
     if turns == 0 || stops.len() < 3 || closed(stops) {
         return None;
     }
-    let mut memo = HopMemo::new();
+    let mut memo = HopMemo::of(net.stops_tram(stops) || net.path_tram(path));
     let mut best: (Vec<u32>, Vec<u32>) = (vec![], vec![]);
     for &s in stops {
         best = best_slot(net, &best.0, s, &mut memo, ones)?;
@@ -1876,6 +2124,21 @@ fn lead_in(r: &Resolved, toward: (f64, f64), scaled: bool, cap: f64) -> Option<P
     lead_in_capped(r.x, r.y, r.level, nearer_dir(r, toward)?, toward, scaled, cap)
 }
 
+/// The lead-ins at the two ends of a stretch, a and b (`at_a`, `at_b`: that end's lead-in toward a
+/// point), with the corners `between`. With none, an end the other lies straight ahead of gets no
+/// lead-in, and the other end's lead-in would then move its straight off the heading, a kink at the
+/// node (T-4152): such an end is aimed at the other's lead-in instead.
+fn end_leads(at_a: impl Fn((f64, f64)) -> Option<Pi>, at_b: impl Fn((f64, f64)) -> Option<Pi>, a: (f64, f64), b: (f64, f64), between: &[Pi]) -> (Option<Pi>, Option<Pi>) {
+    if let (Some(f), Some(l)) = (between.first(), between.last()) {
+        return (at_a((f.x, f.y)), at_b((l.x, l.y)));
+    }
+    match (at_a(b), at_b(a)) {
+        (None, Some(q)) => (at_a((q.x, q.y)), Some(q)),
+        (Some(p), None) => (Some(p), at_b((p.x, p.y))),
+        pair => pair,
+    }
+}
+
 /// Street corners `tram_ends` may drop at each end of a route.
 const TRAM_DROP: usize = 3;
 
@@ -1911,8 +2174,7 @@ fn tram_ends(ra: &Resolved, rb: &Resolved, pis: Vec<Pi>, scaled: bool, r_min: f6
                 continue;
             }
             let rest = &pis[da..n - db];
-            let la = lead(ra, rest.first().map_or((rb.x, rb.y), |p| (p.x, p.y)));
-            let lb = lead(rb, rest.last().map_or((ra.x, ra.y), |p| (p.x, p.y)));
+            let (la, lb) = end_leads(|t| lead(ra, t), |t| lead(rb, t), (ra.x, ra.y), (rb.x, rb.y), rest);
             let mut v = vec![Pi::new(ra.x, ra.y, 0.0, ra.level)];
             v.extend(la);
             v.extend_from_slice(rest);
@@ -1923,8 +2185,7 @@ fn tram_ends(ra: &Resolved, rb: &Resolved, pis: Vec<Pi>, scaled: bool, r_min: f6
             }
         }
     }
-    let la = lead_in(ra, pis.first().map_or((rb.x, rb.y), |p| (p.x, p.y)), scaled, cap);
-    let lb = lead_in(rb, pis.last().map_or((ra.x, ra.y), |p| (p.x, p.y)), scaled, cap);
+    let (la, lb) = end_leads(|t| lead_in(ra, t, scaled, cap), |t| lead_in(rb, t, scaled, cap), (ra.x, ra.y), (rb.x, rb.y), &pis);
     (pis, la, lb)
 }
 
@@ -1995,6 +2256,45 @@ fn tangent_arc(x: f64, y: f64, level: i8, level_to: i8, dir: f64, to: (f64, f64)
     (Ok(pis), circle)
 }
 
+/// A design speed as the drawing tool takes it, km/h (`set_design_speed`).
+fn design_kmh(kmh: f64) -> f64 {
+    if kmh.is_finite() { kmh.clamp(DESIGN_MIN_KMH, DESIGN_SPEEDS[DESIGN_SPEEDS.len() - 1]) } else { DESIGN_SPEEDS[0] }
+}
+
+/// T-4210: the track tool's ghost of a tangent segment (`route_op_as` with tangent drawing, no corners clicked, a free
+/// end): from (x, y) at `level`, leaving on plane heading `dir` (rad), to (tx, ty) at the same level, laid as that
+/// route is (`tangent_arc`, `design_radii`, the fit) for the design speed `kmh` and track kind (`kind` as
+/// `set_route_kind`, `hsr` as `set_route_hsr`), and drawn as its preview is. Nothing of the network is read, so the
+/// page draws it at once while the clock worker checks and prices the same route; where the route meets water,
+/// a ramp or other track the worker's answer differs and replaces it. Returns [end heading (plane rad), the curve's
+/// circle (x, y, ground radius; NaN for a straight), speeds count n, n speeds (km/h per drawn step), then
+/// `preview_route`'s layout with ok 1 and no cost (NaN)]; empty where the route is refused (behind the heading).
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn ghost_tangent(x: f64, y: f64, dir: f64, tx: f64, ty: f64, level: i8, scaled: bool, kmh: f64, kind: u8, hsr: bool) -> Vec<f64> {
+    let kind = TrackKind::from_u8(kind).filter(|k| k.spec().family != 0).unwrap_or_else(|| TrackKind::from_hsr(hsr));
+    let cap = design_radius(design_kmh(kmh)).max(kind.spec().min_radius);
+    // a free end is placed on the millimetre grid (`resolve`)
+    let to = Pi::new(tx, ty, 0.0, level).quantised();
+    let (pis, circle) = tangent_arc(x, y, level, level, dir, (to.x, to.y), scaled, cap);
+    let Ok(pis) = pis else { return vec![] };
+    let mut verts = vec![Pi::new(x, y, 0.0, level)];
+    verts.extend(pis);
+    verts.push(to);
+    let made: Vec<usize> = (1..verts.len() - 1).collect();
+    design_radii(&mut verts, &made, cap, scaled);
+    let f = geom::fit_in(&verts, scaled);
+    let speeds = render_speeds(&f.pieces, &f.vert, kind.v_cap(), geom::ramps().old);
+    let end = f.pieces.last().map_or(dir, |p| p.th0 + p.k * p.plen);
+    let c = circle.unwrap_or([f64::NAN; 3]);
+    let mut out = vec![end, c[0], c[1], c[2], speeds.len() as f64];
+    out.extend(speeds.iter().map(|&v| v as f64));
+    out.extend([1.0, f64::NAN, f.len, verts.len() as f64, f64::NAN]);
+    vertex_rows(&f, &verts, &mut out, kind.v_cap());
+    render_samples(&f.pieces, &f.vert, &mut out);
+    out
+}
+
 /// A lead-in PI leaving (x, y) on heading `dir` towards `toward` (`lead_in`), or None when the
 /// way to `toward` is already within the node's tolerance of the heading.
 fn lead_in_along(x: f64, y: f64, level: i8, dir: f64, toward: (f64, f64), scaled: bool) -> Option<Pi> {
@@ -2018,17 +2318,20 @@ fn lead_in_capped(x: f64, y: f64, level: i8, dir: f64, toward: (f64, f64), scale
     Some(Pi::new(x + dir.cos() * d, y + dir.sin() * d, 0.0, level).quantised())
 }
 
-/// Points along an alignment for drawing: x, y, height triples; arcs within 5 cm, straights
-/// every 100 m (so ramps show), ramp ends included.
-fn render_speeds(pieces: &[geom::Piece], vert: &[[f64; 2]], cap: f64) -> Vec<f32> {
+/// The speed limit of each segment `render_samples` draws, km/h: curves and (T-3027) ramps, as
+/// `geom::limits` with `old` for track from before T-3027.
+fn render_speeds(pieces: &[geom::Piece], vert: &[[f64; 2]], cap: f64, old: bool) -> Vec<f32> {
     if pieces.is_empty() { return vec![]; }
+    let lims = geom::limits(pieces, vert, old, cap);
     render_chainages(pieces, vert).windows(2).map(|pair| {
         let mid = (pair[0] + pair[1]) * 0.5;
-        let i = pieces.partition_point(|p| p.s0 <= mid).saturating_sub(1);
-        (pieces[i].v_curve().min(cap) * 3.6) as f32
+        let i = lims.partition_point(|l| l.s0 <= mid).saturating_sub(1);
+        (lims[i].v * 3.6) as f32
     }).collect()
 }
 
+/// Points along an alignment for drawing: x, y, height triples; arcs within 5 cm, straights
+/// every 100 m (so ramps show), ramp ends included.
 fn render_chainages(pieces: &[geom::Piece], vert: &[[f64; 2]]) -> Vec<f64> {
     let mut ss: Vec<f64> = vec![];
     for p in pieces {
@@ -2174,10 +2477,10 @@ impl TrackApi {
         if self.w.net.edge_ok(id) && self.w.net.edge_built[id as usize] {
             return self.refuse(Issue::NoSuchEdge { edge: id });
         }
-        self.run(Op::Edge { id, data: Some(EdgeData { a, b, tracks, pis: pis_from(pis), built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0 }) })
+        self.run(Op::Edge { id, data: Some(EdgeData { a, b, tracks, pis: pis_from(pis), built: false, off: false, thru: vec![], crossover: false, kind: TrackKind::Regular, sep: false, day: 0, oneway: 0, join: [0; 2], limit: 0, ramp: 0 }) })
     }
     pub fn set_station(&mut self, node: u32, platform: u16, name: String) -> u32 {
-        self.run(Op::Station { node, data: Some(StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new() }) })
+        self.run(Op::Station { node, data: Some(StationData { platform, name, named: false, built: false, off: false, upgrades: 0, berth: None, day: 0, one: 0, fare: 0, own: String::new(), road: None }) })
     }
     /// What constructing these would cost now, US$M (junctions and crossings they complete
     /// included).
@@ -2235,20 +2538,6 @@ impl TrackApi {
 
 #[cfg(test)]
 impl TrackApi {
-    /// Tests only: add or replace a line at trains per hour; its path is the fastest route through
-    /// the stops, and the next settle gives it whole trains (T-1146).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_line(&mut self, id: u32, stops: &[u32], high: f32, medium: f32, low: f32, dwell_s: f32, turnaround_s: f32, cars: u8, colour: u32, name: String) -> u32 {
-        let Some(path) = self.w.net.route(stops, &[]) else {
-            return self.refuse(Issue::LinePath { line: id });
-        };
-        let mut d = LineData { rows: 0, x: Default::default(), symbol: String::new(), trains: None, auto: None, name, colour, stops: stops.to_vec(), path, tph: [high, medium, low], dwell_s, turnaround_s, cars, fast: false, bus: None, ferry: None, group: 0, group_name: String::new(), group_look: Default::default(), day: 0, hand: false, one_way: false, limit: 0, twin: Default::default(), weekend: Default::default(), ones: vec![], fare_dist: false };
-        d.x = crate::track::net::Extra::of_high(&d);
-        self.run(Op::Line { id, data: Some(d) })
-    }
-    pub(crate) fn set_schedule(&mut self, id: u32, high: f32, medium: f32, low: f32) -> u32 {
-        self.run(Op::Schedule { id, tph: [high, medium, low] })
-    }
     /// Detailed refusal text for native test failures; absent from the production WASM API.
     fn issues(&self) -> String {
         self.issues.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>().join("\n")
@@ -2263,6 +2552,11 @@ mod flip_tests;
 mod realwater_tests;
 #[cfg(test)]
 mod bus_tests;
+#[cfg(test)]
+mod keeps_tests;
+/// T-4249: an edit rebuilds the bus lines and ways back it reaches.
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod loop_tests;
 #[cfg(test)]
@@ -2280,6 +2574,8 @@ mod quad_edit_tests;
 /// T-1615: routes ramp over or under track they would cross flat.
 #[cfg(test)]
 mod ramp_tests;
+#[cfg(test)]
+mod ramp_speed_tests;
 #[cfg(test)]
 mod beside_tests;
 
@@ -2302,6 +2598,9 @@ mod stop_pass_tests;
 mod stop_order_tests;
 #[cfg(test)]
 mod oneway_tests;
+/// T-3835: a loop its track takes round only one way runs one way.
+#[cfg(test)]
+mod loop_way_tests;
 #[cfg(test)]
 mod limits_tests;
 /// T-3103, T-3092: flat-junction badges and real flyovers.
@@ -2321,6 +2620,10 @@ mod upgrade_tests;
 /// T-1382: the changes the clock worker reads its state rows again for.
 #[cfg(test)]
 mod changed_tests;
+
+/// T-4299: the kept money against a whole rebuild after each kind of edit.
+#[cfg(test)]
+mod kept_tests;
 
 /// T-1964: station placements across joints between pieces of track.
 #[cfg(test)]
@@ -2349,6 +2652,14 @@ mod water_gap_tests;
 #[cfg(test)]
 mod built_day_tests;
 #[cfg(test)]
+mod streets_rework_tests;
+#[cfg(test)]
 mod lane_preview_tests;
 #[cfg(test)]
 mod twin_tests;
+/// T-4112: stations placed away from a piece's ramps leave them where they were.
+#[cfg(test)]
+mod t4112_tests;
+/// T-4152: joining onto the end of other track.
+#[cfg(test)]
+mod t4152_tests;

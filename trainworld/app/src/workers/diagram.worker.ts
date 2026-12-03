@@ -19,8 +19,10 @@ import { placeCityNames, type CityNames, type ZoneLabel } from "../diagram/cityN
 import { groundSea, realWater, type GroundSea, type RealWater, type WaterMask } from "../diagram/waterReal";
 import type { DiagramWater } from "../diagram/water";
 import { rubberSheet, sheetWarp, type Sheet } from "../diagram/sheet";
-import { riverCellM, setCarrySolver, SHEET_LINES, sheetLines, sheetMap, type CarrySolverMaker, type SheetLines } from "../diagram/sheetLines";
+import { carryMap, riverCellM, setCarrySolver, SHEET_LINES, sheetLayout, sheetMap, type CarrySolverMaker, type SheetLines } from "../diagram/sheetLines";
 import { wasmCarrySolver } from "../diagram/carryWasm";
+import { thinLines, type ThinDrawn, type ThinIn } from "../diagram/thin";
+import { fetchRange } from "./rangeFetch";
 
 /** per graph node: its name, and its width in CSS px on one line and on two (0 where not split) */
 export type DiagramNames = { text: string[]; width: Float32Array; width2: Float32Array; fontPx: number };
@@ -33,11 +35,14 @@ export type ZoneTowns = { name: string; width: number; x: number; y: number; big
 export type ToDiagram =
   | { kind: "graph"; graph: DiagramGraph; names: DiagramNames; seq: number; zones?: ZoneOutlines; frame: ZoneFrame; water: boolean; sheet: { packs: string; zones: string[]; carryJs?: boolean }; keep?: number[] }
   | { kind: "zones"; zones: ZoneOutlines }
-  | { kind: "towns"; towns: { id: string; list: ZoneTowns }[] };
+  | { kind: "towns"; towns: { id: string; list: ZoneTowns }[] }
+  /** T-3360: the bus and ferry lines for a layout still drawn, its graph's metres */
+  | { kind: "thin"; seq: number; lines: ThinIn[]; ask: number };
 export type FromDiagram =
   | { kind: "layout"; seq: number; graph: DiagramGraph; layout: DiagramLayout; drawing: Drawing; names: NamePlan; ms: { drawing: number; names: number; borders: number; cities: number } }
   | { kind: "borders"; seq: number; borders: DiagramBorders; cities?: CityNames }
   | { kind: "water"; seq: number; water: DiagramWater }
+  | { kind: "thin"; seq: number; thin: ThinDrawn[]; ask: number; ms: number }
   | { kind: "progress"; seq: number; share: number }
   | { kind: "sheet"; seq: number; sheet: Sheet; ms: { masks: number; ground: number; sheet: number; lines: number; rivers: number; map: number }; lines: SheetLines["info"] & { map: Record<string, number> } };
 
@@ -89,6 +94,14 @@ const keep = (zones: ZoneOutlines) => {
 
 self.onmessage = async (e: MessageEvent<ToDiagram>) => {
   const m = e.data;
+  if (m.kind === "thin") {
+    // fitted into the layout as drawn, from the map carried with its stations; nothing is laid out again
+    const s = shown.get(m.seq);
+    if (!s) return;
+    const t0 = performance.now(), thin = thinLines(m.lines, carryMap(s.sheet.lines.carry), s.sheet.lines.k, s.layout, s.d);
+    (self as unknown as Worker).postMessage({ kind: "thin", seq: m.seq, thin, ask: m.ask, ms: performance.now() - t0 } satisfies FromDiagram);
+    return;
+  }
   if (m.kind === "zones" || m.kind === "towns") {
     if (m.kind === "zones") keep(m.zones);
     else for (const t of m.towns) towns.set(t.id, t.list);
@@ -126,27 +139,28 @@ async function onSheet(m: Extract<ToDiagram, { kind: "graph" }>, at: { packs: st
   const sheet = rubberSheet(m.graph, { masks: got, frame, sea });
   const t3 = performance.now();
   progress(0.1);
-  const lines = sheetLines(m.graph, sheet, SHEET_LINES, (s) => progress(0.1 + 0.7 * s)), g = lines.graph, layout = lines.layout, K = lines.k, warp = sheetWarp(sheet);
-  const t4 = performance.now();
-  const d = drawing(g, layout);
-  const names = placeNames(g, layout, d, m.names.text, m.names.width, m.names.width2, m.names.fontPx);
-  const t5 = performance.now();
   // the narrow rivers on the ground, with the water on (kept while the stations and tracks are the same)
   let rivers: RealWater | null = null;
   const cellM = riverCellM(m.graph);
   if (m.water && cellM) {
     rivers = kept(sheetRivers, key, () => realWater(m.graph, got, frame, sea, cellM));
   }
-  const t5r = performance.now();
-  progress(0.9);
+  const t3r = performance.now();
+  // the lines, the rivers routed after them (laid out again round stations a river finds on the wrong bank) and the map
+  const { lines, map } = sheetLayout(m.graph, sheet, shapesOf(frame), !!m.water, rivers, SHEET_LINES, (s) => progress(0.1 + 0.8 * s));
+  const g = lines.graph, layout = lines.layout, K = lines.k, warp = sheetWarp(sheet);
+  const t4 = performance.now();
+  const d = drawing(g, layout);
+  const names = placeNames(g, layout, d, m.names.text, m.names.width, m.names.width2, m.names.fontPx);
+  const t5 = performance.now();
+  progress(0.95);
   const on: OnSheet = { lines, real: m.graph, water: !!m.water, rivers, toSheet: (x, y) => { const [a, b] = warp(x, y); return [a * K, b * K]; } };
-  const map = sheetMap(lines, m.graph, shapesOf(frame), on.water, SHEET_LINES, false, rivers);
   if (map.water) d.water = map.water;
   if (outlines.size) (d.borders = map.borders), (names.cities = cities(g, layout, map.borders, m.names.fontPx, frame, on));
   const t6 = performance.now();
   shown.set(m.seq, { seq: m.seq, graph: g, layout, d, fontPx: m.names.fontPx, frame, sheet: on });
   const { raster: _, ...posted } = sheet;
-  (self as unknown as Worker).postMessage({ kind: "sheet", seq: m.seq, sheet: posted, ms: { masks: t1 - t0, ground: t2 - t1, sheet: t3 - t2, lines: t4 - t3, rivers: t5r - t5, map: t6 - t5r }, lines: { ...lines.info, map: map.info } } satisfies FromDiagram);
+  (self as unknown as Worker).postMessage({ kind: "sheet", seq: m.seq, sheet: posted, ms: { masks: t1 - t0, ground: t2 - t1, sheet: t3 - t2, lines: t4 - t3r, rivers: t3r - t3, map: t6 - t5 }, lines: { ...lines.info, map: map.info } } satisfies FromDiagram);
   (self as unknown as Worker).postMessage({ kind: "layout", seq: m.seq, graph: m.graph, layout, drawing: d, names, ms: { drawing: t5 - t4, names: 0, borders: t6 - t5, cities: 0 } } satisfies FromDiagram);
 }
 
@@ -175,9 +189,7 @@ function maskOf(packs: string, id: string): Promise<WaterMask | null> {
       const row = head.arrays.find((a: { name: string }) => a.name === "water_row"), xs = head.arrays.find((a: { name: string }) => a.name === "water_x");
       if (!head.water || !row || !xs) return null;
       const start = row.offset, end = xs.offset + xs.count * 2;
-      const res = await fetch(url + ".bin", { headers: { Range: `bytes=${start}-${end - 1}` }, cache: "no-store" });
-      if (!res.ok) throw new Error(`${res.status} ${url}.bin`);
-      const buf = await res.arrayBuffer(), base = res.status === 206 ? start : 0, w = head.water;
+      const buf = await fetchRange(url + ".bin", start, end), base = start, w = head.water;
       return {
         cell: w.cell_m, x0: w.origin_m[0], y0: w.origin_m[1], w: w.size[0], h: w.size[1],
         rows: new Uint32Array(buf.slice(row.offset - base, row.offset - base + row.count * 4)), runs: new Uint16Array(buf.slice(xs.offset - base, xs.offset - base + xs.count * 2)),

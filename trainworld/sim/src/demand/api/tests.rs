@@ -2,15 +2,19 @@ use super::*;
 use crate::demand::network::{route_nodes, RealNet};
 use crate::demand::{kernel, pack, synth};
 
-/// A small pack (the synthetic city's inner 12 km, gravity solved and shipped) and two
-/// crossing lines.
-pub(super) fn small() -> (DemandApi, Vec<f32>, Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+/// The small pack: the synthetic city's inner 12 km, gravity solved and shipped.
+pub(super) fn small_pack() -> (String, Vec<u8>) {
     let mut city = synth::synth_city(1).inner(12_000.0);
     let p = Params::default();
     let z = kernel::build_zones(&city, p.zone_m);
     let g = kernel::gravity(&z, &p, 100, 1e-5);
     city.gravity = Some(kernel::to_pack_gravity(&z, &g, &p));
-    let (h, b) = pack::write(&city);
+    pack::write(&city)
+}
+
+/// The small pack and two crossing lines.
+pub(super) fn small() -> (DemandApi, Vec<f32>, Vec<u32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (h, b) = small_pack();
     let api = DemandApi::new(&h, &b).unwrap();
     // stations every 1 km along x and along y through the centre (shared at the origin)
     let mut xy = vec![];
@@ -80,6 +84,22 @@ fn the_service_span_prices_stops_with_no_train_due() {
     assert_eq!(api.same, (1 << PERIODS) - 1 - 2);
 }
 
+/// T-4048: stations within the merge distance are one demand station, unless the player separated them.
+#[test]
+fn separated_stations_are_never_merged() {
+    let xy = [0.0, 0.0, 50.0, 0.0, 90.0, 0.0];
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[]);
+    assert_eq!(map, vec![0, 0, 0]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[1, 0, 2, 0]);
+    assert_eq!(map, vec![0, 1, 1], "0 kept from both; 1 and 2 still one");
+    // a third station within the merge distance of both (a bus stop between them, say) takes one of them, not both
+    let xy = [0.0, 0.0, 80.0, 0.0, 40.0, 0.0];
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[]);
+    assert_eq!(map, vec![0, 0, 0]);
+    let (_, _, map) = merge_stations(&xy, &[0], &[], 100.0, &[0, 1]);
+    assert_eq!(map, vec![0, 1, 0], "the station between goes with the first, the other stays apart");
+}
+
 /// T-161: snapshot complexes carried to demand stations; a demand station in two complexes
 /// joins them; a list of the wrong length means none.
 #[test]
@@ -108,6 +128,29 @@ fn complexes_follow_merged_stations() {
     let plain = (0..g.adj_to.len()).filter(|&e| g.adj_seg[e] == u32::MAX && g.adj_to[e] < g.n_st as u32).count();
     // each end has one route node a run (the line's first or last stop), both runs: 4 walks
     assert_eq!(walks, plain + 4);
+}
+
+/// T-4265: the same network again with its stations' complex numbers moved (a station added anywhere renumbers the
+/// stations of no complex, `packService`) keeps the layout, so a zone's subzones stay those of the final shown; a
+/// station moved makes a new one.
+#[test]
+fn layout_kept_through_renumbered_complexes() {
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    let mut complex: Vec<u32> = (0..xy.len() as u32 / 2).map(|i| 100 + i).collect();
+    complex[16] = 100;
+    api.set_complexes(&complex);
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert!(!api.layout_kept(), "a first network is a new layout");
+    api.set_complexes(&complex.iter().map(|c| c + 7).collect::<Vec<_>>());
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    assert!(api.layout_kept(), "the same grouping under other numbers");
+    let slower: Vec<f32> = times.iter().map(|t| t * 1.1).collect();
+    api.set_network(&xy, &n, &stops, &slower, &tph, &cars).unwrap();
+    assert!(api.layout_kept(), "run times are no part of the layout");
+    let mut moved = xy.clone();
+    moved[2] += 50.0;
+    api.set_network(&moved, &n, &stops, &slower, &tph, &cars).unwrap();
+    assert!(!api.layout_kept(), "a station moved");
 }
 
 #[test]
@@ -189,6 +232,46 @@ fn searching_only_the_egress_stations_changes_nothing() {
     assert_eq!(l.entry, want.entry);
     assert_eq!(sub.od, api.compact_od(&mo.od, s));
     assert!(rail > 0.0);
+    clear_skim_cache();
+}
+
+/// T-3916: a station people only drive to (beyond every cell's walk, within homes' rides) is where
+/// its trips home end: it is searched towards, and every period's exits are its rail trips, at that
+/// station as at all of them, with nothing cached.
+#[test]
+fn trips_home_end_at_stations_people_drive_to() {
+    let (mut api, mut xy, mut n, mut stops, mut times, mut tph, mut cars) = small();
+    // a two-stop line from 16 km east, 4 km past the city's last cell, to the centre in 4 minutes
+    let far = (xy.len() / 2) as u32;
+    xy.extend([16_000.0, 0.0]);
+    n.push(2);
+    stops.extend([far, 8]);
+    for _ in 0..2 {
+        times.extend([240.0, 0.0, 240.0, 0.0, 240.0, 0.0]);
+    }
+    let at = times.len() - 6;
+    times[at..].copy_from_slice(&[0.0, 240.0, 0.0, 240.0, 0.0, 240.0]);
+    tph.extend([6.0, 6.0, 6.0]);
+    cars.push(8.0);
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    let sz = api.sz.as_ref().unwrap();
+    let far = far as usize;
+    assert!((0..sz.n).all(|u| sz.walk(u).all(|k| sz.acc_st[k] as usize != far)), "nobody walks to it");
+    assert!((0..sz.n).any(|u| sz.ride(u).any(|k| sz.acc_st[k] as usize == far)), "homes drive to it");
+    assert!(api.want[far]);
+    for q in 0..PERIODS {
+        clear_skim_cache();
+        assert!(api.solve(q));
+        // (entries and exits count a trip before its ride is walked: the boardings and alightings
+        // are the rides)
+        let rn_st = api.route_nodes(q).0;
+        let at_far = |v: Vec<f32>| v.iter().zip(&rn_st).filter(|&(_, &st)| st as usize == far).map(|(x, _)| x).sum::<f32>();
+        let (on, off) = (at_far(api.board(q)), at_far(api.alight(q)));
+        let (w, h) = (TO_WORK[q], TO_HOME[q]);
+        assert!(on > 1.0, "period {q}: rides from it");
+        // its trips start and end at home: out at the share of trips to work, back at trips home
+        assert!((off / on - h / w).abs() <= 1e-3 * (h / w), "period {q}: out {on}, back {off}, shares {w} and {h}");
+    }
     clear_skim_cache();
 }
 
@@ -1395,9 +1478,9 @@ fn empty_network_is_all_road_and_walk() {
 }
 
 /// T-2195: a ferry line comes as a line of two cars (`BOAT_DEMAND_CARS` in the app): two cars'
-/// seats, rated load and crush, the track sim's `BOAT_CRUSH`, and no bus boarding cost.
+/// seats, rated load and crush, the track sim's `BOAT_CRUSH`, and no bus line (a bus's crowding).
 #[test]
-fn a_boat_is_two_cars_and_boards_as_a_train() {
+fn a_boat_is_two_cars_and_no_bus() {
     let (mut api, xy, n, stops, times, tph, mut cars) = small();
     cars[1] = 2.0;
     api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
@@ -1405,8 +1488,6 @@ fn a_boat_is_two_cars_and_boards_as_a_train() {
     assert_eq!((net.line_seats[1], net.line_rated[1], net.line_crush[1]), (2.0 * SEATS_PER_CAR, 2.0 * RATED_PER_CAR, 2.0 * CRUSH_PER_CAR));
     assert_eq!(net.line_crush[1] as f64, crate::track::params::BOAT_CRUSH);
     assert!(!net.bus_line(1));
-    let g = kernel::build_graph(&net, &Params::default());
-    assert!(g.rn_bus.iter().all(|&b| b == 0.0));
 }
 
 /// T-2365: the commutes by length add up to the periods' summaries, block by block, on any kind
@@ -1509,4 +1590,225 @@ fn reverse_stops_reach_the_graph() {
     assert!(DemandApi::period_net(api.svc.as_ref().unwrap(), 0).back_stops.is_empty());
     assert!(api.solve(0));
     println!("rail trips, period 0: {rail:.1} with the platform beside, {:.1} without", api.summary(0)[2]);
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// T-3892: commute fans ride a ferry where it is their cheaper way: line b a ferry, its riders and
+/// the rail trips up, a trip still one entry; no flags, all 0, or a ferry no trip reaches solve as
+/// before to the bit, free flow and crowded.
+#[test]
+fn commute_fans_ride_where_a_ferry_is_their_way() {
+    let (api0, mut xy, mut n, mut stops, mut times, mut tph, mut cars) = small();
+    // a third line of two stations 60 km out, out of every trip's reach
+    let far = (xy.len() / 2) as u32;
+    xy.extend([60_000.0, 0.0, 62_000.0, 0.0]);
+    n.push(2);
+    stops.extend([far, far + 1]);
+    times.extend([240.0, 0.0, 240.0, 0.0, 240.0, 0.0, 0.0, 240.0, 0.0, 240.0, 0.0, 240.0]);
+    tph.extend([6.0, 6.0, 6.0]);
+    cars.push(8.0);
+    drop(api0);
+    let solve = |ferry: &[u8], crowd: bool| {
+        let (mut api, ..) = small();
+        api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+        api.set_ferry(ferry).unwrap();
+        for q in 0..PERIODS {
+            assert!(api.solve(q));
+            if crowd {
+                assert!(api.crowd(q));
+            }
+        }
+        api
+    };
+    assert!(solve(&[], false).set_ferry(&[1, 0]).is_err());
+    for crowd in [false, true] {
+        let plain = solve(&[], crowd);
+        for same in [solve(&[0, 0, 0], crowd), solve(&[0, 0, 1], crowd)] {
+            for q in 0..PERIODS {
+                assert_eq!(bits(&plain.seg(q)), bits(&same.seg(q)));
+                assert_eq!(bits(&plain.board(q)), bits(&same.board(q)));
+                let (x, y) = (plain.summary(q), same.summary(q));
+                assert_eq!((&x[..4], &x[5..]), (&y[..4], &y[5..]));
+            }
+        }
+        let fans = solve(&[0, 1, 0], crowd);
+        for q in 0..PERIODS {
+            let line_b = |a: &DemandApi| a.board(q)[34..68].iter().sum::<f32>();
+            if q < 4 {
+                assert!(line_b(&fans) > line_b(&plain), "period {q}: line b {} against {}", line_b(&fans), line_b(&plain));
+                assert!(fans.summary(q)[2] > plain.summary(q)[2]);
+            }
+            for (nm, a) in [("plain", &plain), ("fans", &fans)] {
+                let (entries, exits): (f32, f32) = (a.entries(q).iter().sum(), a.exits(q).iter().sum());
+                let rail = a.summary(q)[2] as f32;
+                assert!((entries - rail).abs() <= 1e-3 * rail.max(1.0) && (exits - rail).abs() <= 1e-3 * rail.max(1.0), "{nm} period {q}: entries {entries}, exits {exits}, rail trips {rail}");
+            }
+        }
+    }
+}
+
+/// T-3892: the commute's fans are the mix of two choices: everyone at the ordinary costs and
+/// everyone at the fans' (`er` with each station pair a ferry is a fan's way at the fans' exp), at
+/// `COMMUTE_FAN_SHARE`, with the walk tier and the walking rule off; with the rule on, close. (Every
+/// origin here has a station some fan reaches cheaper by the ferry: its rides reach every one.)
+#[test]
+fn commute_fans_are_the_mix_of_two_choices() {
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    api.set_ferry(&[0, 1]).unwrap();
+    assert!(api.solve(0));
+    let st = api.per[0].as_ref().unwrap();
+    let sz = api.sz.as_ref().unwrap();
+    let s = st.g.n_st;
+    for rule in [false, true] {
+        let mut p = st.p.clone();
+        p.walk_tier = 0.0;
+        if !rule {
+            p.walk_rule = 0.0;
+        }
+        let sk = kernel::skims(&st.g, &p);
+        let er = kernel::station_exp(&sk, &p);
+        let cf = kernel::CommuteFans::new(&st.g, &p, &sk, &[false, true]).unwrap();
+        let mut er_f = er.clone();
+        for b in 0..p.n_bands() {
+            let (th, off) = p.band(b);
+            for at in 0..s * s {
+                if cf.fc.via[at] != kernel::NO_FAN {
+                    er_f[b * s * s + at] = kernel::fast_exp(-th * (cf.fc.cost[at] - off));
+                }
+            }
+        }
+        let choice = |er: &[f32], fans: Option<&kernel::CommuteFans>| kernel::mode_choice_fans(&api.z, &api.gr, sz, er, &sk.walk, &sk.walk_max, s, &p, &api.nr, (0, 1), fans);
+        let (mo, m0, m1) = (choice(&er, Some(&cf)), choice(&er, None), choice(&er_f, None));
+        // T-3160: only the rows of the origins' stations worked out, the same bits
+        for (fans, part) in [(Some(&cf), (0, 1)), (None, (0, 1)), (Some(&cf), (1, 2))] {
+            let full = kernel::mode_choice_fans(&api.z, &api.gr, sz, &er, &sk.walk, &sk.walk_max, s, &p, &api.nr, part, fans);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for src in [kernel::ExpSrc::Skims(&sk, &p), kernel::ExpSrc::Capped(&sk, &p, 3), kernel::ExpSrc::Capped(&sk, &p, 1)] {
+                let rows = kernel::mode_choice_rows(&api.z, &api.gr, sz, src, &sk.walk, &sk.walk_max, s, &p, &api.nr, part, fans);
+                assert_eq!(full.rail.to_bits(), rows.rail.to_bits());
+                assert!(full.rail > 0.0);
+                assert_eq!(bits(&full.od), bits(&rows.od), "rule {rule}, part {part:?}");
+                assert_eq!(bits(&full.od_fan), bits(&rows.od_fan));
+                assert_eq!(bits(&full.acc_home), bits(&rows.acc_home));
+            }
+        }
+        let f = cf.share as f64;
+        let mix =|a: f64, b: f64| (1.0 - f) * a + f * b;
+        let tol = if rule { 2e-3 } else { 1e-4 };
+        let close = |a: f64, b: f64| (a - b).abs() <= tol * a.abs().max(b.abs()).max(1.0);
+        assert!(m1.rail > m0.rail * 1.001, "the fans' costs take more rail trips: {} against {}", m1.rail, m0.rail);
+        assert!(close(mo.rail, mix(m0.rail, m1.rail)), "rule {rule}: rail {} against {}", mo.rail, mix(m0.rail, m1.rail));
+        assert!(close(mo.sense.d, mix(m0.sense.d, m1.sense.d)));
+        assert!(close(mo.rail_walk, mix(m0.rail_walk, m1.rail_walk)));
+        let sum = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>();
+        assert!(close(sum(&mo.od) + sum(&mo.od_fan), mo.rail), "the station pairs hold every rail trip");
+        assert!(close(sum(&mo.acc_home), mo.rail) && close(sum(&mo.acc_work), mo.rail));
+        assert!(sum(&mo.od_fan) > 0.0);
+        let mut fan_origins = 0;
+        for u in 0..sz.n {
+            let fan = (sz.acc_off[u] as usize..sz.acc_off[u + 1] as usize).any(|k| cf.fc.row[sz.acc_st[k] as usize]);
+            if fan {
+                fan_origins += 1;
+                assert!(close(mo.rail_by_sub[u] as f64, mix(m0.rail_by_sub[u] as f64, m1.rail_by_sub[u] as f64)), "subzone {u}");
+            } else {
+                assert_eq!(mo.rail_by_sub[u].to_bits(), m0.rail_by_sub[u].to_bits(), "subzone {u}, no fans");
+            }
+        }
+        assert!(fan_origins > 0);
+        if !rule {
+            // station pair by station pair (the fans' on a ferry in `od_fan`)
+            let (mut worst, mut top) = (0f64, 0f64);
+            for at in 0..s * s {
+                let want = mix(m0.od[at] as f64, m1.od[at] as f64);
+                worst = worst.max((mo.od[at] as f64 + mo.od_fan[at] as f64 - want).abs());
+                top = top.max(want);
+            }
+            assert!(worst <= 1e-4 * top, "station pairs off by {worst} of {top}");
+        }
+    }
+}
+
+/// T-3892: a fan's way back reaches only stations searched to (the assignment drops flow towards
+/// any other): a ferry from the centre to a port past every cell's walk and drive (T-3916: a port
+/// homes drive to is searched to) with a train on from it, flagged a ferry. A fan may leave the ferry
+/// there; the commute's fans never do, and every rail trip is one entry and one exit.
+#[test]
+fn commute_fans_go_back_by_stations_searched_to() {
+    let (mut api, mut xy, mut n, mut stops, mut times, mut tph, mut cars) = small();
+    let port = (xy.len() / 2) as u32;
+    xy.extend([30_000.0, 0.0]);
+    let two = |t: f32| [t, 0.0, t, 0.0, t, 0.0, 0.0, t, 0.0, t, 0.0, t];
+    // a ferry from the centre (station 8) 20 minutes to a port 30 km out, a train on a minute to
+    // station 16 (as times, not as km)
+    n.extend([2, 2]);
+    stops.extend([8, port, port, 16]);
+    times.extend(two(1200.0));
+    times.extend(two(60.0));
+    tph.extend([30.0; 6]);
+    cars.extend([2.0, 8.0]);
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    let p = api.svc.as_ref().unwrap().st_map[port as usize] as usize;
+    assert!(!api.want[p], "the port is searched to by no strategy");
+    let flags = [false, false, true, false];
+    api.set_ferry(&[0, 0, 1, 0]).unwrap();
+    for q in 0..PERIODS {
+        assert!(api.solve(q));
+        let (entries, exits): (f32, f32) = (api.entries(q).iter().sum(), api.exits(q).iter().sum());
+        let rail = api.summary(q)[2] as f32;
+        assert!((entries - rail).abs() <= 1e-3 * rail && (exits - rail).abs() <= 1e-3 * rail, "period {q}: entries {entries}, exits {exits}, rail trips {rail}");
+    }
+    // on the skims the pass solves on: the fan ways leaving the ferry at an unsearched port and
+    // going on from it, all of them and the commute's
+    let st = api.per[0].as_ref().unwrap();
+    let s = st.g.n_st;
+    let (all, kept) = with_skims(&st.g, &st.p, &api.want, |sk| {
+        let on = |via: &[u16], ports: &[u32]| {
+            (0..s * s)
+                .filter(|&at| via[at] != kernel::NO_FAN && {
+                    let q = ports[via[at] as usize] as usize;
+                    at % s != q && sk.slot[q] == u32::MAX
+                })
+                .count()
+        };
+        let fc = kernel::FanCosts::new(&st.g, &st.p, sk, &flags).unwrap();
+        let cf = kernel::CommuteFans::new(&st.g, &st.p, sk, &flags);
+        (on(&fc.via, &fc.ports), cf.map_or(0, |c| on(&c.fc.via, &c.fc.ports)))
+    });
+    assert!(all > 0 && kept == 0, "fan ways on from the port: {all}, the commute's {kept}");
+}
+
+/// T-3923: nothing is dropped on the small city's two crossing lines, in any period. (Every demand test
+/// also fails on a drop: `kernel::note_dropped` panics in a test build unless the test sets `KNOWN_DROPS`.)
+#[test]
+fn no_trips_are_dropped_on_the_small_city() {
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    for q in 0..PERIODS {
+        assert!(api.solve(q));
+        assert_eq!(api.dropped(q), 0.0, "period {q}");
+        assert!(api.entries(q).iter().sum::<f32>() > 0.0, "period {q} has no trips to lose");
+    }
+}
+
+/// T-3923: trips towards a station the search was not asked to reach are counted in `dropped`, and
+/// the log names the stations and adds up to it (every other demand test panics on such a drop).
+#[test]
+fn trips_towards_an_unsearched_station_are_counted() {
+    let (mut api, xy, n, stops, times, tph, cars) = small();
+    api.set_network(&xy, &n, &stops, &times, &tph, &cars).unwrap();
+    let all = api.want.len();
+    assert!(all > 1, "the network wants a search of stations");
+    api.want = (0..all).map(|i| i == 0).collect();
+    kernel::KNOWN_DROPS.with(|k| k.set(true));
+    kernel::DROP_LOG.with(|l| l.borrow_mut().clear());
+    assert!(api.solve(1));
+    let dropped = api.dropped(1);
+    let logged: f64 = kernel::DROP_LOG.with(|l| l.borrow().iter().map(|e| e.1).sum());
+    assert!(dropped > 0.0, "nothing counted");
+    assert!((dropped - logged).abs() <= 1e-3 * dropped, "counted {dropped}, logged {logged}");
+    assert!(kernel::DROP_LOG.with(|l| l.borrow().iter().all(|e| e.0 != 0)), "station 0 was searched");
 }

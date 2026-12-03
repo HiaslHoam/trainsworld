@@ -7,6 +7,11 @@ impl Market {
     /// flights from `directs`. T-1277: a plane's fare weighs the departing country's, so the two ways
     /// can differ; the split is their mean.
     pub(super) fn corridor_mode(&self, directs: &Directs, a: usize, b: usize) -> [f32; 2] {
+        self.corridor_mode_with(directs, a, b, true)
+    }
+    /// `corridor_mode`, with the zones on two lands (`apart`) or without (T-4199: as the market's corridor
+    /// file has it, made with no zone open).
+    pub(super) fn corridor_mode_with(&self, directs: &Directs, a: usize, b: usize, lands: bool) -> [f32; 2] {
         let (car, x, y) = if self.rules.slot[a] != u32::MAX && self.rules.slot[b] != u32::MAX {
             let r = self.pr(a, b);
             (r.car, r.air, self.pr(b, a).air)
@@ -25,7 +30,97 @@ impl Market {
             (r.car, r.flown(p, q, &self.mp), r.flown(q, p, &self.mp))
         };
         let air = 0.5 * (x + y);
-        [air, if car { 1. - air } else { 0. }]
+        if !car {
+            return [air, 0.];
+        }
+        // T-2216 stage 3: the share of the trips between zones on two lands has no car: it flies where
+        // the places have a plane, and otherwise has no way but rail
+        let f = if a == b || !lands { 0. } else { self.apart().cross.get(&(self.corridor(a, b) as u32)).copied().unwrap_or(0.) };
+        if f > 0. {
+            let rest = 1. - air;
+            return [if air > 0. { air + rest * f } else { 0. }, rest * (1. - f)];
+        }
+        [air, 1. - air]
+    }
+    /// T-2216 stage 3: where zones on two lands (`zone_land`) take the car away from places that have
+    /// one: each corridor's share of its longer trips, and each place's share of its own row. The zones
+    /// off their place's landmass are counted by their share of the place's departures and attraction
+    /// (`zone_place_eachway`), so a place that is not open is counted as well; a pair with an off-land
+    /// zone at each end is counted from both, held at 1.
+    pub(super) fn apart(&self) -> &Apart {
+        self.apart.get_or_init(|| {
+            let mut out = Apart::default();
+            if !zone_lands_on() {
+                return out;
+            }
+            let np = self.places.len();
+            let mut cross: HashMap<u32, f64> = HashMap::new();
+            for (p, lo, hi) in self.place_spans() {
+                let off: Vec<usize> = (lo..hi).filter(|&z| self.zone_land(&self.zones[z]) != self.places[p].road).collect();
+                if off.is_empty() {
+                    continue;
+                }
+                let pl = &self.places[p];
+                // (the zones' sums: a pair's trips are linear in them)
+                let (g, t, a, ta) = off.iter().fold((0., 0., 0., 0.), |s, &z| (s.0 + self.zones[z].g, s.1 + self.zones[z].t, s.2 + self.zones[z].a, s.3 + self.zones[z].ta));
+                let share = 0.5 * (if pl.g > 0. { g / pl.g } else { 0. } + if pl.a > 0. { a / pl.a } else { 0. });
+                for q in 0..np {
+                    if q == p || !self.places[q].has || self.places[q].road != pl.road {
+                        continue;
+                    }
+                    let (r, back, w) = (self.pr(p, q), self.pr(q, p), &self.places[q]);
+                    let x = if r.near { self.place_eachway(p, q) * share } else { 0.5 * (self.directed_by(r.b, r.rel, r.pull, r.pull_near, g, t, w.a, w.ta, r.km) + self.directed_by(back.b, back.rel, back.pull, back.pull_near, w.g, w.t, a, ta, r.km)) };
+                    if x > 0. {
+                        *cross.entry(self.corridor(p, q) as u32).or_default() += x;
+                    }
+                }
+                // its own row: the zone pairs on two lands, over the row's
+                let mut own = 0.;
+                for &z in &off {
+                    let zl = self.zone_land(&self.zones[z]);
+                    for b in lo..hi {
+                        if b == z || (off.binary_search(&b).is_ok() && b < z) || self.zone_land(&self.zones[b]) == zl {
+                            continue;
+                        }
+                        let t = self.eachway(&self.zones[z], &self.zones[b]);
+                        if t >= self.rule.min_trips {
+                            own += t;
+                        }
+                    }
+                }
+                if let Some(&row) = self.near.get(&(p as u32, p as u32)) {
+                    if row > 0. && own > 0. {
+                        out.own.insert(p as u32, (own / row).min(1.) as f32);
+                    }
+                }
+            }
+            for (c, x) in cross {
+                let (a, b) = self.corridor_ends(c as usize);
+                let whole = self.place_eachway(a, b);
+                if whole > 0. {
+                    out.cross.insert(c, (x / whole).min(1.) as f32);
+                }
+            }
+            out
+        })
+    }
+    /// T-2216: whether an outing from home zone `h` (here) to activity zone `a` (global) is between two
+    /// landmasses, or two zones' lands (an activity zone not open here on its place's): no car, no walking.
+    pub(super) fn everyday_apart(&self, h: u32, a: u32) -> bool {
+        let zh = &self.zones[h as usize];
+        let ca = self.comp_of_gid[a as usize];
+        let off_land = ca != u32::MAX && zone_lands_on() && self.zone_land(zh) != self.zone_land(&self.zones[ca as usize]);
+        islands() && (off_land || self.places[zh.place].road != self.places[self.gid_place[a as usize] as usize].road)
+    }
+    /// The two places of corridor `c` (`corridor`'s numbering).
+    pub(super) fn corridor_ends(&self, c: usize) -> (usize, usize) {
+        let np = self.places.len();
+        let (mut lo, mut hi) = (0, np);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if tri(np, mid, mid) <= c { lo = mid } else { hi = mid }
+        }
+        (lo, lo + c - tri(np, lo, lo))
     }
     /// T-1373: the lean of trips from place `i` to place `j` on a going-out day: positive from the
     /// larger to the smaller (`Place::lean_size`), the opposite of `j` to `i`'s; their trips are
@@ -138,6 +233,101 @@ impl Market {
             pair_rule(&self.places, &self.countries, &self.rule, self.ground, &self.mp, &self.drives, i, j)
         }
     }
+    /// T-2216 stage 2: zone `z`'s land (`Zone::land`), its place's landmass on its pack's main part.
+    #[inline(always)]
+    pub(super) fn zone_land(&self, z: &Zone) -> i64 {
+        if z.land == MAIN_LAND { self.places[z.place].road } else { z.land }
+    }
+    /// T-2216 stage 2: site `s`'s (global) land, its own part's, as `zone_land`.
+    #[inline]
+    pub(super) fn site_land_of(&self, s: usize) -> i64 {
+        let l = self.site_land.binary_search_by_key(&(s as u32), |e| e.0).map_or(MAIN_LAND, |k| self.land_codes[self.site_land[k].1 as usize]);
+        if l == MAIN_LAND { self.places[self.zones[self.cell_zone[s]].place].road } else { l }
+    }
+    /// T-2216 stage 2: each of `net`'s stations' land, its nearest site's (a ferry port's, its own
+    /// shore's: the local layer's rule, T-2214), as `zone_land`; `None` with no site within 20 km
+    /// (open to every zone: only a long ride reaches it, and its land is not known).
+    pub(super) fn station_lands(&self, net: &crate::demand::network::Network) -> Vec<Option<i64>> {
+        const B: f32 = 2000.;
+        const FAR: f32 = 20000.;
+        let ns = net.n_stations();
+        let mut best = vec![(FAR * FAR, usize::MAX); ns];
+        for g in &self.groups {
+            let c = &g.city;
+            if c.x.is_empty() {
+                continue;
+            }
+            let (x0, y0) = (c.x.iter().cloned().fold(f32::INFINITY, f32::min), c.y.iter().cloned().fold(f32::INFINITY, f32::min));
+            let (x1, y1) = (c.x.iter().cloned().fold(f32::NEG_INFINITY, f32::max), c.y.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+            let (w, h) = (((x1 - x0) / B) as i32 + 1, ((y1 - y0) / B) as i32 + 1);
+            let mut off = vec![0u32; (w * h + 1) as usize];
+            let bucket = |x: f32, y: f32| ((((x - x0) / B) as i32).clamp(0, w - 1) * h + (((y - y0) / B) as i32).clamp(0, h - 1)) as usize;
+            for i in 0..c.len() {
+                off[bucket(c.x[i], c.y[i]) + 1] += 1;
+            }
+            for i in 0..(w * h) as usize {
+                off[i + 1] += off[i];
+            }
+            let mut fill = off.clone();
+            let mut cells = vec![0u32; c.len()];
+            for i in 0..c.len() {
+                let b = bucket(c.x[i], c.y[i]);
+                cells[fill[b] as usize] = i as u32;
+                fill[b] += 1;
+            }
+            for s in 0..ns {
+                let (sx, sy) = match (&self.anchor, &g.frame) {
+                    (Some(a), Some(f)) if a != f => {
+                        let (lon, lat) = a.to_lonlat(net.st_x[s] as f64, net.st_y[s] as f64);
+                        let (x, y) = f.from_lonlat(lon, lat);
+                        (x as f32, y as f32)
+                    }
+                    _ => (net.st_x[s], net.st_y[s]),
+                };
+                // (no nearer site here than the best so far: the box is farther)
+                let (dx, dy) = ((x0 - sx).max(sx - x1).max(0.), (y0 - sy).max(sy - y1).max(0.));
+                if dx * dx + dy * dy >= best[s].0 {
+                    continue;
+                }
+                let (bx, by) = ((((sx - x0) / B).floor() as i32).clamp(0, w - 1), (((sy - y0) / B).floor() as i32).clamp(0, h - 1));
+                for r in 0..(w.max(h) + 1) {
+                    // ring r's buckets are at least (r - 1) buckets off
+                    let near = (r - 1).max(0) as f32 * B;
+                    if near * near + dx * dx + dy * dy >= best[s].0 {
+                        break;
+                    }
+                    for gx in (bx - r).max(0)..=(bx + r).min(w - 1) {
+                        for gy in (by - r).max(0)..=(by + r).min(h - 1) {
+                            if (gx - bx).abs() != r && (gy - by).abs() != r {
+                                continue;
+                            }
+                            let k = (gx * h + gy) as usize;
+                            for &i in &cells[off[k] as usize..off[k + 1] as usize] {
+                                let d2 = (c.x[i as usize] - sx).powi(2) + (c.y[i as usize] - sy).powi(2);
+                                if d2 < best[s].0 {
+                                    best[s] = (d2, g.lo + i as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.iter().map(|&(_, site)| (site != usize::MAX).then(|| self.site_land_of(site))).collect()
+    }
+    /// The modes of the zone pair (a, b): its places' rule (`pr`), but with no car where the two
+    /// zones are on two lands (`zone_land`, T-2216 stage 2), and then, as between two landmasses, the
+    /// imagined drive over a bridge that is not there: the rule's, no ferry. A plane stays.
+    #[inline(always)]
+    pub(super) fn zone_rule(&self, a: &Zone, b: &Zone) -> PairRule {
+        let mut r = self.pr(a.place, b.place);
+        if r.car && zone_lands_on() && self.zone_land(a) != self.zone_land(b) {
+            r.car = false;
+            r.cross = Cost::default();
+            (r.rt, r.rk) = (Drive::RULE.rt, Drive::RULE.rk);
+        }
+        r
+    }
     /// Trips a day from zone-like sums `(g, t)` at place `i` to `(a, ta)` at place `j`, `d` km.
     #[inline(always)]
     pub(super) fn directed(&self, i: usize, j: usize, g: f64, t: f64, a: f64, ta: f64, d: f64) -> f64 {
@@ -151,6 +341,15 @@ impl Market {
         let ground = if g > 0. { g * self.rule.ground(d) * a } else { 0. };
         let tail = if t > 0. { t * self.rule.tail(d) * ta * rel } else { 0. };
         b * self.pull_w(pull, pull_near, d) * (ground + tail)
+    }
+    /// `directed_by` with the ground and tail curves and the pull's phase-in at the pair's distance given
+    /// (`curves`): the same figure to the bit.
+    #[inline(always)]
+    pub(super) fn directed_with(b: f64, rel: f64, pull: f64, pull_near: f64, g: f64, t: f64, a: f64, ta: f64, (gc, tc, pc): (f64, f64, f64)) -> f64 {
+        let ground = if g > 0. { g * gc * a } else { 0. };
+        let tail = if t > 0. { t * tc * ta * rel } else { 0. };
+        let pw = if pull > 0. || pull_near > 0. { 1. + pull * pc + pull_near } else { 1. };
+        b * pw * (ground + tail)
     }
     /// T-3240: a pair's pull at `d` km, from its full strength less 1, plus T-3254's unfaded local pull
     /// (exactly 1 with neither).
@@ -260,6 +459,16 @@ impl Market {
     /// commutes on it from the rows (`commute_rows`, by place) or else from the composition's.
     pub(super) fn corridors_of(&self, commute_rows: Option<&[Vec<(u32, f64)>]>) -> Corridors {
         let np = self.places.len();
+        let (commute, commuters) = self.corridor_commutes(commute_rows);
+        let prep = TripPrep::of(self);
+        let (table, daily, to_places, pairs) = self.corridor_table(&prep);
+        let leaving_by: Vec<f64> = (0..np).map(|p| if self.places[p].has { (self.places[p].dep - to_places[p]).max(0.) } else { 0. }).collect();
+        // (no `prep` kept: with the table made, a corridor's trips are read from it)
+        Corridors { id: next_corridors_id(), daily, leaving: leaving_by.iter().sum(), table: table.into(), book: None, prep: Default::default(), commute, commuters, leaving_by, place_pairs: pairs, rows: Default::default() }
+    }
+    /// The commutes on each corridor, both ways (corridor ascending), and the commuters: `corridors_of`'s.
+    pub(super) fn corridor_commutes(&self, commute_rows: Option<&[Vec<(u32, f64)>]>) -> (Vec<(u32, f64)>, f64) {
+        let np = self.places.len();
         let mut commute: BTreeMap<u32, f64> = BTreeMap::new();
         let mut commuters = 0.;
         match commute_rows {
@@ -281,44 +490,12 @@ impl Market {
                 }
             }
         }
-        // what `pair_trip_rule` reads of each place, once a place: the border factor's general
-        // part, and whether its country is in the open area (country ids name one country each)
-        let rule = &self.rule;
-        let general: Vec<f64> = self.places.iter().map(|p| rule.border * p.inc.powf(rule.border_eps)).collect();
-        let open_area: Vec<bool> = self.countries.iter().map(|c| OPEN_AREA.contains(&c.as_str())).collect();
-        // T-3240: each country's pull gamma within it, and whether its residents see none
-        let home_gamma: Vec<f64> = self.countries.iter().map(|c| rule.pull_gamma_of(c, c)).collect();
-        let near_gamma: Vec<f64> = self.countries.iter().map(|c| rule.pull_near_gamma_of(c, c)).collect();
-        let off: Vec<bool> = self.countries.iter().map(|c| rule.pull_off.contains(c)).collect();
-        let factors = |i: usize, j: usize| {
-            let (p, q) = (&self.places[i], &self.places[j]);
-            let b = if p.country == q.country {
-                1.
-            } else if open_area[p.country as usize] && open_area[q.country as usize] {
-                OPEN_AREA_BORDER.max(general[i])
-            } else {
-                general[i]
-            };
-            // a ratio of 1 or more is held at 1, and 1 to any power is 1
-            let rel = if p.inc > 0. {
-                let x = (q.inc / p.inc).min(1.);
-                if x == 1. { 1. } else { x.powf(rule.eps_t) }
-            } else {
-                1.
-            };
-            // as `pair_trip_rule`'s
-            let pull = if q.px > 0. && !off[p.country as usize] {
-                ((if p.country == q.country { home_gamma[q.country as usize] } else { rule.pull_gamma_x }) * q.px).exp_m1()
-            } else {
-                0.
-            };
-            let pull_near = if q.px > 0. && p.country == q.country && near_gamma[q.country as usize] > 0. {
-                (near_gamma[q.country as usize] * q.px).exp_m1()
-            } else {
-                0.
-            };
-            (b, rel, pull, pull_near)
-        };
+        (commute.into_iter().collect(), commuters)
+    }
+    /// Every corridor's longer trips (`Table`), with their sum a day both ways, each place's trips with
+    /// every place (its own pairs counted once) and the directed place pairs with trips.
+    pub(super) fn corridor_table(&self, prep: &TripPrep) -> (Table, f64, Vec<f64>, usize) {
+        let np = self.places.len();
         // (corridor order is this loop's order, so the lists come sorted; sized for every pair of places
         // with zones, nearly all of which have trips, so they never grow by doubling)
         let has = self.places.iter().filter(|p| p.has).count();
@@ -328,28 +505,14 @@ impl Market {
         let mut to_places = vec![0f64; np];
         let mut pairs = 0usize;
         for i in 0..np {
-            let p = &self.places[i];
-            if !p.has {
+            if !self.places[i].has {
                 continue;
             }
             for j in i..np {
-                let q = &self.places[j];
-                if !q.has {
+                if !self.places[j].has {
                     continue;
                 }
-                let km = if i == j {
-                    0.
-                } else if self.ground {
-                    chord_km(&p.u, &q.u)
-                } else {
-                    ((p.x - q.x).hypot(p.y - q.y) / 1000.) as f64
-                };
-                let t = if km < rule.near_km {
-                    self.near.get(&(i as u32, j as u32)).copied().unwrap_or(0.)
-                } else {
-                    let ((bi, ri, ui, ni), (bj, rj, uj, nj)) = (factors(i, j), factors(j, i));
-                    (self.directed_by(bi, ri, ui, ni, p.g, p.t, q.a, q.ta, km) + self.directed_by(bj, rj, uj, nj, q.g, q.t, p.a, p.ta, km)) * 0.5
-                };
+                let t = prep.trip(self, i, j);
                 if t > 0. {
                     let c = tri(np, i, j);
                     at[c / 64] |= 1 << (c % 64);
@@ -362,9 +525,32 @@ impl Market {
                 }
             }
         }
-        let leaving_by: Vec<f64> = (0..np).map(|p| if self.places[p].has { (self.places[p].dep - to_places[p]).max(0.) } else { 0. }).collect();
         ct.shrink_to_fit();
-        Corridors { id: next_corridors_id(), daily, leaving: leaving_by.iter().sum(), has_trips: at, trips: ct, commute: commute.into_iter().collect(), commuters, leaving_by, place_pairs: pairs, rows: Default::default(), rank: Default::default() }
+        (Table { has_trips: at, trips: ct, rank: Default::default() }, daily, to_places, pairs)
+    }
+    /// T-4199: every corridor's longer trips, worked out now if the corridors came from the market's
+    /// corridor file.
+    pub(super) fn table(&self) -> &Table {
+        self.cw.table.get_or_init(|| self.corridor_table(self.prep()).0)
+    }
+    pub(super) fn prep(&self) -> &TripPrep {
+        self.cw.prep.get_or_init(|| TripPrep::of(self))
+    }
+    /// T-4199: corridor `c` (places `a` <= `b`)'s longer trips a day as `Table::trips_of` gives them,
+    /// from the table if it is made, else worked out alone (the same bits).
+    pub(super) fn trips_at(&self, c: usize, a: usize, b: usize) -> f64 {
+        match self.cw.table.get() {
+            Some(t) => t.trips_of(c),
+            None => self.trips_alone(a, b),
+        }
+    }
+    /// Corridor (a <= b)'s longer trips a day both ways, worked out alone as `corridor_table` does.
+    pub(super) fn trips_alone(&self, a: usize, b: usize) -> f64 {
+        if !self.places[a].has || !self.places[b].has {
+            return 0.;
+        }
+        let t = self.prep().trip(self, a, b);
+        if t > 0. { (2. * t) as f32 as f64 } else { 0. }
     }
     /// Each open place's run of zones (zones are laid out place by place): (place, first, end).
     pub(super) fn place_spans(&self) -> Vec<(usize, usize, usize)> {

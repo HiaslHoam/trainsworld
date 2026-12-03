@@ -443,12 +443,20 @@ NATIONAL = {
 }
 
 
+# T-3762: places the World Bank does not list take a stand-in's employment and age shares, vulnerable employment and
+# GDP (nocar): Guadeloupe, Martinique and Saint-Barthelemy France's; French Guiana its neighbour Suriname's (closer in
+# age and employment than France's: a third of its people are under 15); the Caribbean Netherlands Curacao's; Anguilla
+# and Montserrat Antigua's. No tertiary figure is borrowed (tertiary_share: None)
+WB_STANDIN = {"GP": "FR", "MQ": "FR", "BL": "FR", "GF": "SR", "BQ": "CW", "AI": "AG", "MS": "AG"}
+
+
 def worldbank(iso2):
     """(jobs per resident, share aged 0-14) from the World Bank's ILO employment-to-population
     ratio (15+) and population ages 0-14, the latest year with both."""
     if iso2 in NATIONAL:
         emp, kids, year, _ = NATIONAL[iso2]
         return emp * (1 - kids), kids, year
+    iso2 = WB_STANDIN.get(iso2, iso2)
     path = netget.cached_json(WORLDBANK.format(iso2=iso2), raw(f"worldbank_{iso2}.json"), timeout=60)
     with open(path) as f:
         rows = json.load(f)[1]
@@ -515,6 +523,12 @@ NATIONAL_TERTIARY = {
     "DM": (1_500 / 66_510, 2023, "Dominica State College, about 1,500 students (the college's own page, 2023), over the "
            "World Bank's 2023 population, 66,510; excludes the UWI Open Campus and offshore medical schools (T-3755)",
            "https://dsc.edu.dm/about/"),
+    # the World Bank has no tertiary enrolment for Iraq (T-3763)
+    "IQ": (1_333_610 / (46_118_793 - 2_517_534 - 2_401_724 - 1_599_871), 2024, "COSIT Annual Statistical Abstract 2024, "
+           "table 29/9: 1,333,610 students in universities, the Technical Education Commission and private colleges in "
+           "2023/24, the federal ministry's (the Kurdistan Region's universities are not in the table), over the 2024 "
+           "census outside Erbil, Sulaymaniyah and Duhok, 39,599,664; the Kurdistan Region taken at the same rate (T-3763)",
+           "https://cosit.gov.iq/documents/AAS2024/09.pdf"),
 }
 
 
@@ -531,6 +545,8 @@ def tertiary_share(iso2):
     both, or NATIONAL_TERTIARY's; (share, year), or (None, None) where neither has a figure (T-288)."""
     if iso2 in NATIONAL_TERTIARY:
         return NATIONAL_TERTIARY[iso2][0], NATIONAL_TERTIARY[iso2][1]
+    if iso2 in WB_STANDIN:
+        return None, None
     by = {}
     for ind in ("SE.TER.ENRL", "SP.POP.TOTL"):
         path = netget.cached_json(WB_TERTIARY.format(iso2=iso2, ind=ind), raw(f"worldbank_{iso2}_{ind}.json"), timeout=60)
@@ -1775,9 +1791,20 @@ def airports(city, boundary):
     cfg = b.CITIES[city]
     aps = air.airports_in(boundary)
     found = air.terminals(city, boundary, aps) if aps else {}
-    # pack share: GHSL population around the airport within 300 km at exp(-d/20 km); in the
-    # boundary or not. A 60 km pad is enough (exp(-3) beyond it).
-    arr, X0, Y0 = ghsl_window("pop", boundary.bounds, cfg.get("epoch", 2020), pad_m=60000.0)
+    air.fill_wikidata_boardings([ap["iata"] for ap in aps])  # one query for the zone's airports
+    counts = {}
+    for ap in aps:
+        given = cfg.get("boardings", {}).get(ap["ident"])  # a city's own figure first (T-291)
+        if given:
+            counts[ap["ident"]] = (given[0], given[1], "config")
+        else:  # a national authority's count or Wikidata's, the newer (T-2896)
+            counts[ap["ident"]] = air.best_boardings(ap)
+    # T-3502: each airport's decay and reach by its O&D passengers (2 x boardings x O&D share)
+    reach = {ap["ident"]: air.reach_of(2.0 * (counts[ap["ident"]][0] or 0.0) * air.od_share_of(ap, cfg)[0]) for ap in aps}
+    # pack share: GHSL population around the airport at exp(-d/decay); in the boundary or not. A
+    # 60 km pad is enough at 20 km (exp(-3) beyond it); a big airport's reach is its pad.
+    pad = max([60000.0] + [r for d, r in reach.values() if d > air.DECAY_M])
+    arr, X0, Y0 = ghsl_window("pop", boundary.bounds, cfg.get("epoch", 2020), pad_m=pad)
     f = 10
     h, w = arr.shape[0] // f, arr.shape[1] // f
     blk = arr[:h * f, :w * f].reshape(h, f, w, f).sum(axis=(1, 3))
@@ -1791,18 +1818,16 @@ def airports(city, boundary):
     index = {int(c): i for i, c in enumerate(cells)}
     trips = np.zeros(len(cells), "<f4")
     audit, sites_out = [], []
-    air.fill_wikidata_boardings([ap["iata"] for ap in aps])  # one query for the zone's airports
     for ap in aps:
-        given = cfg.get("boardings", {}).get(ap["ident"])  # a city's own figure first (T-291)
-        if given:
-            boardings, when, source = given[0], given[1], "config"
-        else:  # a national authority's count or Wikidata's, the newer (T-2896)
-            boardings, when, source = air.best_boardings(ap)
+        boardings, when, source = counts[ap["ident"]]
         if not boardings:
             audit.append(ap | dict(skipped="no passenger count"))
             continue
         d = air.metres(ap["lat"], ap["lon"], lat, lon)
-        wgt = pp * np.exp(-d / air.DECAY_M)
+        decay, reach_m = reach[ap["ident"]]
+        # an airport at the 20 km decay keeps its weight as before T-3502; a bigger one's people past
+        # its reach drop out (cross_everyday's draw sums the same kernel, fading the trips after)
+        wgt = pp * np.exp(-d / decay) * ((d <= reach_m) if decay > air.DECAY_M else 1.0)
         share = float(wgt[ins].sum() / wgt.sum())
         od, od_from = air.od_share_of(ap, cfg)
         daily = boardings * od * share / air.DAYS
@@ -1816,7 +1841,7 @@ def airports(city, boundary):
         else:  # T-2896 (5): what the airport's people outside the zone send, for cross_everyday
             sites_out.append(dict(ident=ap["ident"], iata=ap["iata"], lat=ap["lat"], lon=ap["lon"],
                                   outside_outings=boardings * od * (1.0 - share) / air.DAYS,
-                                  outside_weight=float(wgt[~ins].sum())))
+                                  outside_weight=float(wgt[~ins].sum()), decay_m=decay, reach_m=reach_m))
         audit.append(ap | dict(boardings=boardings, when=when, source=source, od_share=od, od_from=od_from, pack_share=share, daily_outings=daily,
                                placed=len(placed), max_snap_m=max((p[2] for p in placed), default=None)))
         print(f"  {ap['ident']} {ap['name']}: {boardings:,.0f} boardings ({source} {when}), O&D {od:.2f} ({od_from}), pack {share:.2f}, "
@@ -1827,7 +1852,8 @@ def airports(city, boundary):
         airports=sum(1 for r in audit if r.get("placed")), outings=float(trips.sum(dtype=np.float64)), decay_m=air.DECAY_M,
         origin_mix="half residents, half visitors (jobs and leisure/hotel jobs, a quarter each)",
         formula="daily outings = passengers / 2 (a national authority's count, else Wikidata patronage; the newer year, "
-                "the lower within one) x O&D share (1, or judgement for hubs) x pack share (GHSL population x exp(-d/20 km)) / 366",
+                "the lower within one) x O&D share (1, or judgement for hubs) x pack share (GHSL population x exp(-d/20 km); "
+                "over 10M O&D passengers a year the decay and the 80 km reach grow with them, T-3502) / 366",
         limitations="no connecting-share source", sources=[air.OURAIRPORTS, WIKIDATA, "pipeline/airport_passengers.csv"],
         # per airport, the outings of the people outside the boundary (the pack share's rest) and their GHSL weight
         # (people x exp(-d/20 km)): cross_everyday draws them over the neighbouring packs (T-2896)

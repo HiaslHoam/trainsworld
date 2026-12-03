@@ -7,12 +7,17 @@ orchestrator is current reads it, not only the session that started the agent. R
                                                         mark read once acted on (tasks.py done/close does it for its T-id)
   venv\Scripts\python.exe trainworld/tools/reports.py sweep [--session <id>] [--since <ISO time>]
   venv\Scripts\python.exe trainworld/tools/reports.py hook                  the SubagentStop hook (stdin JSON)
+  venv\Scripts\python.exe trainworld/tools/reports.py add --name <agent> --text-file <f> [--task T-1] [--kind gemini]
+                                                        keep a report that no hook sees (gemini_agent.py calls Box.add)
 
 The hook (registered in .claude/settings.json) fires when any subagent of any maps session stops. It keeps only
 top-level agents of a session that orchestrates trainworld: one registered by `watch.py --session`, or named on
 notes/handoff.md's Orchestrator or Previous line. The reports are the agent's successful SubagentHandback
-messages and SendMessages to "main"; an agent that has no SubagentHandback tool reports by its last text. It always
-exits 0 and prints nothing, so it can never hold an agent back.
+messages and SendMessages to "main"; a spawned agent (one with a .meta.json) without a SubagentHandback tool reports by its last text, unless that is a compaction summary. It always
+exits 0. It prints nothing, except once per agent stop: a final-text report of more than 18 non-empty lines
+(REPORT_MAX_LINES) is answered with {"decision":"block","reason":...}, which makes the agent rewrite it in 15 or
+fewer. The second stop (stop_hook_active, or an agent already in notes/agent-reports/blocked/) always passes, so
+nothing loops. Reports delivered by SubagentHandback are already sent, so they are not measured.
 
 Files: notes/agent-reports/<id>.json unread, read/<id>.json once marked; one file per report, written by temp file
 and os.replace, so agents finishing together never clash and a repeat stop writes nothing new.
@@ -110,6 +115,16 @@ class Box:
             json.dump(rec, f, ensure_ascii=False, indent=1)
         os.replace(tmp, os.path.join(self.dir, rec["id"] + ".json"))
         return True
+
+    def add(self, name, text, task=None, kind="gemini", session="gemini", agent_id=None, model=None, description=""):
+        """Keep a report from an agent outside Claude's hooks. The watch prints it as long as session is not the
+        watching orchestrator's id, so "gemini" rather than a session id."""
+        agent_id = agent_id or f"{kind}-{name}"
+        rid = "r-" + hashlib.sha1(f"{agent_id}\0{kind}\0{text}".encode("utf-8")).hexdigest()[:8]
+        rec = {"id": rid, "at": now_iso(), "session": session, "agent_id": agent_id, "name": name, "task": task,
+               "description": description, "model": model, "kind": kind, "text": text}
+        self.write(rec)
+        return rec
 
     def load(self, d):
         out = []
@@ -263,6 +278,11 @@ def record(box, session, agent_id, meta, es, kind, ts, text):
             "task": task, "description": desc, "model": meta.get("model"), "kind": kind, "text": text}
 
 
+def is_compaction_summary(text):
+    """The summary a compaction writes starts with an <analysis> or <summary> block (r-f11676a4)."""
+    return re.match(r"\s*<(analysis|summary)>", text) is not None
+
+
 def from_stop(box, data):
     """Records for one SubagentStop: what the agent's latest turn delivered."""
     sid = data.get("session_id") or ""
@@ -283,10 +303,42 @@ def from_stop(box, data):
         if mentions_handback(path):
             return []
         text = (data.get("last_assistant_message") or "").strip()
-        if not text:
-            return []
+        if not text or not meta or is_compaction_summary(text):
+            return []        # no .meta.json: not a spawned agent (an orchestrator's own tab), nothing to report
         sent = [("final-text", None, text, None)]
     return [record(box, sid, agent_id, meta, es, k, ts, t) for k, ts, t, _ in sent]
+
+
+REPORT_MAX_LINES = 18
+REPORT_TARGET = 15
+
+
+def too_long(box, data):
+    """The block reason if this stop's final-text report is over the limit and the agent hasn't been blocked yet."""
+    sid = data.get("session_id") or ""
+    path = data.get("agent_transcript_path") or ""
+    if data.get("stop_hook_active") or not sid or not box.accepts(sid):
+        return None
+    meta = meta_for(path)
+    if not meta or int(meta.get("spawnDepth") or 1) > 1:
+        return None
+    text = (data.get("last_assistant_message") or "").strip()
+    if not text or is_compaction_summary(text):
+        return None
+    if deliveries(entries(path))[0] or mentions_handback(path):
+        return None                              # it reports through SubagentHandback: already sent, can't be held
+    n = sum(1 for l in text.splitlines() if l.strip())
+    if n <= REPORT_MAX_LINES:
+        return None
+    agent_id = data.get("agent_id") or os.path.basename(path)[6:-6]
+    mark = os.path.join(box.dir, "blocked", re.sub(r"[^\w.-]", "_", agent_id) + ".txt")
+    if os.path.exists(mark):
+        return None
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    with open(mark, "w", encoding="utf-8") as f:
+        f.write(f"{now_iso()} {n} lines\n")
+    return (f"Your report is {n} lines; the orchestrator's limit is {REPORT_TARGET}. Rewrite it in {REPORT_TARGET} lines "
+            "or fewer: what changed and where, check results, strings, anything for Anita. Detail goes in your notes file.")
 
 
 def projects_dir():
@@ -341,12 +393,22 @@ def main():
     w.add_argument("--since", help="ISO time; default each session's registration, else 12 hours ago")
     g = sub.add_parser("register")
     g.add_argument("session")
+    d = sub.add_parser("add")
+    d.add_argument("--name", required=True)
+    d.add_argument("--text-file", required=True)
+    d.add_argument("--task")
+    d.add_argument("--kind", default="gemini")
+    d.add_argument("--model")
     a = ap.parse_args()
     box = Box(a.root)
 
     if a.cmd == "hook":
         try:
             data = json.loads(sys.stdin.buffer.read().decode("utf-8", errors="replace") or "{}")
+            reason = too_long(box, data)
+            if reason:
+                print(json.dumps({"decision": "block", "reason": reason}))
+                return 0                         # the rewrite reaches us on the next stop
             for rec in from_stop(box, data):
                 box.write(rec)
         except Exception as ex:                  # never block or disturb an agent's stop
@@ -359,6 +421,11 @@ def main():
         return 0
     if a.cmd == "register":
         print("registered" if box.register(a.session) else "already registered")
+        return 0
+    if a.cmd == "add":
+        with open(a.text_file, encoding="utf-8") as f:
+            rec = box.add(a.name, f.read().strip(), task=a.task, kind=a.kind, model=a.model)
+        print("  " + line(rec))
         return 0
     if a.cmd == "list":
         rs = box.all() if a.all else box.unread()

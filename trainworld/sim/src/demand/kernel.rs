@@ -21,7 +21,7 @@
 use super::lanes::{F4, F8};
 use super::network::Network;
 use super::pack::{City, PackGravity};
-use crate::track::upgrades;
+use crate::track::{streets, upgrades};
 use std::collections::HashMap;
 
 /// Stations kept per cell and per subzone.
@@ -67,6 +67,13 @@ pub struct Params {
     /// A fixed cost per change of train, perceived minutes (Anita, T-717): a change costs this, its
     /// wait and the walk between the two platforms.
     pub transfer_min: f32,
+    /// Anita, 2026-11-20 (T-3888, T-3910): perceived minutes a trip pays where its first boarding
+    /// (`train_in_min`) and where its last ride leaves (`train_out_min`): a general boarding cost on a
+    /// train or tram at any level but a tram stop on the street (T-4041, `Network::pays_ends`). Never
+    /// at a change; buses and ferries pay neither (`Graph::rn_in`). In the
+    /// station pair's cost (`DestSearch::run_by`), not in its real minutes (`Skims::walk`).
+    pub train_in_min: f32,
+    pub train_out_min: f32,
     /// The player's transfer fare (T-1801), perceived minutes, paid on each boarding after a
     /// trip's first; 0 unless set.
     pub xfer_fare: f32,
@@ -146,6 +153,10 @@ pub struct Params {
     /// those trips in chunks of about this size, per block of `CHUNK_BLOCK` destination zones
     /// (`mode_choice`); 0 solves every pair.
     pub commute_chunk: f32,
+    /// T-921: the chunk in people a day, taking effect where it is larger than `commute_chunk`
+    /// (`day x period_share` trips in the period, so every period deals the same pairs); 0 leaves
+    /// `commute_chunk` alone. `commute_chunk` 0 still solves every pair.
+    pub commute_chunk_day: f32,
     /// Mixed into where the chunks start (0 in the game; the level test's other draws, T-1222).
     pub chunk_salt: u32,
     /// Subzone pairs whose cheapest walks at the two ends together cost more than this many
@@ -173,6 +184,12 @@ pub struct Params {
     /// Walks over `WALK_REACH_KM` are not offered.
     pub walk_trip_w: f32,
     pub walk_bonus_min: f32,
+    /// Anita, 2026-11-20 (T-3888, option A): a share `walk_tier` of every trip whose walk the whole
+    /// way costs more than `walk_tier_m` straight metres' (`walk_cost`, so round water counts)
+    /// never walks it: they choose between the network and the car alone (`ratio_share`), and the
+    /// walking rule refuses none of their station pairs (`Params::tier_at`, `tier_choice`).
+    pub walk_tier: f32,
+    pub walk_tier_m: f32,
     /// Commutes walk between cells, not zone centres (T-587): each zone's homes and its jobs are
     /// this many cells, at even steps of their weight, and a zone pair within `WALK_FINE_R`
     /// squares walks at the logsum (scale `beta`) of its cell pairs' walk costs
@@ -195,6 +212,8 @@ pub struct Params {
     pub w_xfer: f32,
     /// Stations of the snapshot this close together are one demand station (`api::merge_stations`).
     pub station_merge_m: f32,
+    /// T-4094: a line's consecutive bus stops this close are one demand station (`busmerge`); 0 for none.
+    pub bus_merge_m: f32,
     /// Riders left behind by full trains wait longer (T-188, `left_behind`): each crowding round
     /// adds the average extra wait at each line, direction and stop to that boarding's cost.
     pub left_behind: bool,
@@ -310,6 +329,9 @@ impl Default for Params {
             // T-371, T-372: 1.5 rather than the usual 2.0 (notes/T-371.md, T-372.md)
             w_walk: 1.5,
             transfer_min: 2.0,
+            // T-3888: Anita's 2 + 2 (2026-11-20)
+            train_in_min: 2.0,
+            train_out_min: 2.0,
             xfer_fare: 0.0,
             fare_min: 6.0,
             fare_w: super::api::FARE_MIN_PER_USD,
@@ -325,11 +347,12 @@ impl Default for Params {
             road_local_km: 2.0,
             road_end_km: 8.0,
             // T-938: T-090's fitted speeds and T-370's 100 km/h, each 10% quicker (Anita)
-            road_open_kmh: 110.0,
-            road_city_kmh: 16.5,
-            road_town_kmh: 44.0,
-            road_dens50: 5000.0,
-            road_far_kmh: 88.0,
+            // (the one copy is in track/streets.rs, which buses use too)
+            road_open_kmh: streets::CAR_OPEN_KMH as f32,
+            road_city_kmh: streets::CAR_CITY_KMH as f32,
+            road_town_kmh: streets::CAR_TOWN_KMH as f32,
+            road_dens50: streets::CAR_DENS50 as f32,
+            road_far_kmh: streets::CAR_FAR_KMH as f32,
             w_drive: 1.33,
             park_min: 7.0,
             // T-380: within about half of real prices from Croydon to Midtown (notes/T-380.md)
@@ -354,6 +377,7 @@ impl Default for Params {
             crowd_start: 0.7,
             prune_trips: 0.0,
             commute_chunk: COMMUTE_CHUNK,
+            commute_chunk_day: COMMUTE_CHUNK_DAY,
             chunk_salt: 0,
             // T-090: holds the pairs at what the 2.5 km edge had; on the real New York network
             // 0.3% of rail trips have walks of 70-80 perceived minutes together and 0.2% were
@@ -370,13 +394,19 @@ impl Default for Params {
             // T-558: the cost as Anita approved it; the constants hold New York's and London's
             // walking as it was (notes/T-558.md; commutes refitted for the cells' walks, T-587)
             walk_trip_w: 1.5,
-            walk_bonus_min: 10.0,
+            // T-3888: Anita removed the head start (2026-11-20; 10 before, T-636)
+            walk_bonus_min: 0.0,
+            // T-3888: game numbers, the median walk (NHTS) and about twice the share who can't
+            // walk far (notes/T-3888.md)
+            walk_tier: 0.1,
+            walk_tier_m: 800.0,
             walk_samples: 6,
             xfer_walk_m: 300.0,
             walk_rule: 1.0,
             xfer_mps: 1.2,
             w_xfer: 1.39,
             station_merge_m: 100.0,
+            bus_merge_m: super::busmerge::MERGE_M,
             left_behind: true,
             routes: None,
             parts: None,
@@ -433,13 +463,18 @@ impl Params {
             // before `set_fares`, which reads it
             "fare_w" => self.fare_w = v,
             "transfer_min" => self.transfer_min = v,
+            "train_in_min" => self.train_in_min = v,
+            "train_out_min" => self.train_out_min = v,
             "crowd_alpha" => self.crowd_alpha = v,
             "xfer_walk_m" => self.xfer_walk_m = v,
             "walk_rule" => self.walk_rule = v,
             "station_merge_m" => self.station_merge_m = v,
+            "bus_merge_m" => self.bus_merge_m = v,
             // the gravity holds the walk's costs: `DemandApi::refresh_walk` after these
             "walk_trip_w" => self.walk_trip_w = v,
             "walk_bonus_min" => self.walk_bonus_min = v,
+            "walk_tier" => self.walk_tier = v,
+            "walk_tier_m" => self.walk_tier_m = v,
             "walk_samples" => self.walk_samples = v as usize,
             "damp_min" => self.damp_min = v,
             "ratio_fade_lo" => self.ratio_fade_lo = v,
@@ -452,6 +487,8 @@ impl Params {
             "pair_walk_max" => self.pair_walk_max = v,
             "prune_trips" => self.prune_trips = v,
             "commute_chunk" => self.commute_chunk = v,
+            "commute_chunk_day" => self.commute_chunk_day = v,
+            "chunk_salt" => self.chunk_salt = v as u32,
             "road_detour" => self.road_detour = v,
             "road_routed_scale" => self.road_routed_scale = v,
             "road_local_km" => self.road_local_km = v,
@@ -737,6 +774,41 @@ impl Params {
         let s1 = (1.0 - w1) * self.ratio_share(rail, road + paid);
         s0 + (1.0 - free) * (s1 - s0)
     }
+    /// T-3888: the walk cost past which a trip's `walk_tier` never walk it whole.
+    #[inline]
+    pub fn tier_cost(&self) -> f32 {
+        self.walk_cost().at(self.walk_tier_m * 0.001)
+    }
+    /// T-3888: the share of a trip's people who never walk it whole, its walk costing `cw` (0 where
+    /// no walk is offered).
+    #[inline]
+    pub fn tier_at(&self, cw: f32) -> f32 {
+        if cw < NO_WALK && cw > self.tier_cost() { self.walk_tier } else { 0.0 }
+    }
+    /// Rail's share of rail + car alone (`ratio_share`), drivers parking free and those paying
+    /// `paid` more mixed as in `car_choice`.
+    #[inline]
+    pub fn ratio_mix(&self, rail: f32, road: f32, paid: f32, free: f32) -> f32 {
+        let s0 = self.ratio_share(rail, road);
+        if paid < 1e-30 {
+            return s0;
+        }
+        let s1 = self.ratio_share(rail, road + paid);
+        s0 + (1.0 - free) * (s1 - s0)
+    }
+    /// T-3888: rail's share of all trips with the walk tier `t` (`tier_at`): `car_choice` for the
+    /// rest (rail at `rail` on the station pairs the walking rule keeps; `kept` false where it keeps
+    /// none) and `ratio_mix` for the tier (rail at `rail_all` on every pair). The same expressions as
+    /// `mode_choice`'s lanes.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn tier_choice(&self, t: f32, kept: bool, util: f32, uw: f32, beta: f32, paid: f32, free: f32, rail: f32, rail_all: f32, road: f32) -> f32 {
+        let main = if kept { self.car_choice(util, uw, beta, paid, free, rail, road) } else { 0.0 };
+        if t <= 0.0 {
+            return main;
+        }
+        (1.0 - t) * main + t * self.ratio_mix(rail_all, road, paid, free)
+    }
     /// Real minutes as the straight metres walking the whole way covers in them, the unit of the
     /// walking rule (`walk_rule`, `Skims::walk`).
     #[inline]
@@ -766,9 +838,14 @@ impl Params {
     }
     /// With no rail: walking's share against the car costing `road` perceived minutes (a driver
     /// who parks free; `paid` more for a space, `free` parking free), the walk `cw` (0 past
-    /// `WALK_REACH_KM`).
+    /// `WALK_REACH_KM`), less the walk tier (`tier_at`).
     #[inline]
     pub fn walk_no_rail(&self, road: f32, paid: f32, free: f32, cw: f32) -> f32 {
+        (1.0 - self.tier_at(cw)) * self.walk_no_rail_all(road, paid, free, cw)
+    }
+    /// `walk_no_rail` as if everyone walked (T-3888: before the walk tier).
+    #[inline]
+    pub fn walk_no_rail_all(&self, road: f32, paid: f32, free: f32, cw: f32) -> f32 {
         if cw >= NO_WALK {
             return 0.0;
         }
@@ -934,6 +1011,7 @@ mod mode;
 mod assign;
 mod stalls;
 mod fare_zones;
+mod fans;
 pub use gravity::*;
 pub use access::*;
 pub use subzones::*;
@@ -942,6 +1020,7 @@ pub use mode::*;
 pub use assign::*;
 pub use stalls::*;
 pub use fare_zones::*;
+pub use fans::*;
 
 #[cfg(test)]
 mod tests;
