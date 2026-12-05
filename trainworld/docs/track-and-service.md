@@ -240,8 +240,9 @@ Full design, numbers and sources: `notes/T-008.md`.
   that its ramps' length gets refused (a platform or crossing on a long ramp, no room for a bridge's
   or an over-track ramp) is laid again with 200 m ramps, then the floor, before it is refused or a
   ramp over track gives way to a flat crossing (`draw.rs` `route_op`, `ramp_tries`). The preview
-  colours the ramp by its speed and labels a ramp slower than the track's cap as a curve is. A
-  piece is never cut where a ramp is. Nodes and platforms sit at whole levels. Tracks cross freely
+  colours the ramp by its speed and labels, as a curve is, each stretch of 10 m or more where a ramp
+  is the lowest limit (`geom::ramp_stretches`; none under a tighter curve); a curve's label takes a
+  slower ramp's limit at its middle (T-4349). A piece is never cut where a ramp is. Nodes and platforms sit at whole levels. Tracks cross freely
   where their heights differ by a level or more; at the same level they make a flat crossing; in
   between is invalid.
 
@@ -1168,7 +1169,7 @@ line panel's round-trip split, waiting at busy track among it: [ui-inspectors.md
   number of pieces, constructed or blueprint). It lowers the piece's cap
   (`Network::v_cap`; the kind's own is `v_kind_cap`), so every train on it, the run times, headway fleets, routing
   times, the map's speed colours and the stop-time hover ("A speed limit on the track") follow; with a line's limit
-  too, the lower holds. The track panel's "Slowest curve" and the curve labels stay the curves'. A split keeps it on
+  too, the lower holds. The track panel's "Slowest curve" and the curve labels leave it out. A split keeps it on
   both halves; pieces join under a new station only where their limits match (`unjoin_near`, as for one-way track).
   Saved in the `LPS1` block (count, then edge index and km/h), save level 20; old saves load with none.
 - **Both pairs of quad track** (T-3333, Anita 2026-11-12; notes/T-3333.md; `track/twin.rs`, `wasm/twin.rs`): a rail
@@ -1863,7 +1864,11 @@ money: it pays, and the cash may go below zero (the cash is not shown; docs/ui-p
   their busiest schedule's trains times their cars. Any edit that makes them need more than are
   owned (a construct that starts a line, a larger allocation, a headway that needs more trains,
   longer trains, or an undo) buys the difference with it, and is refused with nothing changed if
-  construction plus trains is more than the cash. Cars are never sold or refunded: those a line no
+  construction plus trains is more than the cash. Placing a station, removing one and deleting track are never
+  refused for money (Anita 11-25, T-4272): they build nothing, and the cars they make the running lines need are
+  bought right after their answer, once their services are worked out, with any the running lines lacked before it,
+  the cash going below zero if short as a loan payment can, and a notice says what they cost (an undo of one buys only
+  what it needs then, as any undo). Cars are never sold or refunded: those a line no
   longer needs stay in the depot as spares and serve the next line that grows, any line's (T-631).
   Loaded fleets count as already paid. The Money tab lists cars owned, needed and spare (and the
   high-speed cars owned and spare, once there are any); the line
@@ -2498,17 +2503,6 @@ demand level), trips, the boarding account and the fare curve; a bus is one 12 m
   deleting a bus line charges nothing, though the lanes it shared are then counted on the other line. A level-34
   game loads with its overlapping lanes shared, its upkeep lower there and its cash as saved. Removing or redrawing
   a constructed route is final and refunds nothing.
-- **Lane room** (T-3378 stage 2, `bus::lanes::Room`, Anita 11-21): each way of a BRT lane takes 100 buses an hour
-  (`LANE_BUSES_H`). The constructed BRT lines' lanes make a list of ways: per step, the lines whose buses run along it
-  one way (a line runs both ways unless it is a loop run one way), each distinct set once. These are filled as track
-  is: `Capacity::fill` cuts the lines' rates by progressive filling over the ways beside the track's resources, and
-  `line_limits` names a way (`LANE_RES`, kind 15) where it limits a line, so a headway line keeps the buses its
-  share runs and the rest are not bought (`trim_auto`), and a count line's extra buses wait at its ends. Weekends
-  that run their own settle (`settle_weekend`) are cut the same way on their own rates (T-3941). No slowdown:
-  a full lane only cuts buses. Plain bus lines on the road neither count nor are cut. An edit of any bus line settles
-  every BRT line (`sharing_closure`). The bus panel shows the busiest way under the BRT row ("Busiest lane", n/100
-  buses per hour, red once full), the full lane's alert with the buses held out, and the headways it limits.
-  Worked out again only when a BRT route, a loop's one way or the street grids change (`Network::brt_room`).
 - **BRT stations** (T-3378 stage 3, Anita 11-21; `StationData::road`, `TrackApi::add_brt_station`): a station on no
   track, placed with the Station tool's BRT station kind (T-3999) beside a bus line's route within 80 screen pixels of
   ground (146 m at zoom 15 at 40° latitude; 50 m to 400 m), else beside the nearest road a bus may use within 50 m

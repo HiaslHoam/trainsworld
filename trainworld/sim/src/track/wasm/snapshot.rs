@@ -191,14 +191,14 @@ impl TrackApi {
             let ok = svc.map_or(false, |s| s.ok);
             let running = svc.map_or(false, |s| s.running);
             out.extend([l as f64, n.line_colour[i] as f64, ok as u8 as f64, running as u8 as f64, n.line_broken[i] as u8 as f64]);
-            // per row (high, medium, low), each from its slot
-            out.extend(n.rows_of(n.line_tph[i]).iter().map(|&t| t as f64));
+            // per row (high, medium, low), each from its slot (or its own rate when hours mix slots)
+            out.extend(self.line_tph_now(i).iter().map(|&t| t as f64));
             out.push(n.line_cars[i] as f64);
             match svc.filter(|s| s.ok) {
                 Some(s) => {
                     out.push(s.runs[0].len);
                     out.extend(n.rows_of(s.round_trip));
-                    out.extend(n.rows_of(s.trains).iter().map(|&t| t as f64));
+                    out.extend(self.line_trains_now(i).iter().map(|&t| t as f64));
                     out.extend(n.rows_of(s.delay));
                     out.extend([n.line_dwell[i] as f64, n.line_turn[i] as f64, s.cars as f64]);
                 }
@@ -236,6 +236,10 @@ impl TrackApi {
         }
     }
     /// The line's path, `edge << 1 | direction`, first stop to last.
+    /// T-4272: whether line `id` is broken on the track as it is now (`lines_info`'s flag, read alone).
+    pub fn line_broken(&self, id: u32) -> bool {
+        self.w.net.line_ok(id) && self.w.net.line_broken[id as usize]
+    }
     pub fn line_path(&self, id: u32) -> Vec<u32> {
         if self.w.net.line_ok(id) {
             self.w.net.line_path(id).to_vec()

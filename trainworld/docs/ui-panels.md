@@ -330,7 +330,7 @@ wide so a longer date moves nothing [T-1868].
   the clock starts, a cached result's network solved again). The chosen speed's button is dimmed,
   its hover says the clock is held at 4x while demand updates and then returns to the chosen speed, and
   the cap lifts by itself; the status tag shows all the while it holds [T-1790].
-  A new line with no riders yet ("calculating...", running trains that cost and earn nothing) holds
+  A new line still "calculating..." holds
   the cap until its riders land, after quiet edits too [T-2409]. The cap is never lower
   than 4x (Anita, 2026-11-04).
   Demand that stopped (its notice) caps nothing. **A quiet edit does not cap** [T-1803,
@@ -728,7 +728,10 @@ percent, at small stations by more." It applies at once, mid-game too (the figur
 [architecture.md](architecture.md) "A hidden page") [T-826]. "Recalculate trips while paused" (on by default): off, edits made while
 the game is paused start no demand solve; the first moment the game runs again, one solve covers them all
 ([architecture.md](architecture.md) "Editing while paused") [T-3427]. There is no Map detail choice: the map is always the full one
-(the lighter map and its Auto are gone, DECISIONS.md 2026-11-12; a stored Low is dropped). A **Memory** row ends the section:
+(the lighter map and its Auto are gone, DECISIONS.md 2026-11-12; a stored Low is dropped). "Map tile cache" [T-5382; `map/tileCache.ts`],
+a slider of 8 to 60 in steps of 4 with an Auto button (lit while Auto: 12 on a `smallDevice()`, else 28), hover "How many map
+tiles to cache in memory": the tiles each map source keeps once off screen, applied at once; the terrain shading keeps 5
+PNGs per tile, and a video recording lifts the cap. A **Memory** row ends the section:
 "1.4 GB / 8 GB", the memory the game takes now against the most it aims for here (`memBudget`: 8 GB, or 0.75 of a device
 that reports less; 6 where the browser does not say), red above 85% of it, refreshed every 2 s while Settings is open; hover, two lines,
 "About 0.5 GB more per 1,000 stations" and "8 GB limit is an estimate" [T-3329; `game/memoryEstimate.ts`]. The reading is from the demand
@@ -1450,8 +1453,10 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
 - **A copy never ranks**: its header carries `copy` (the share's id), the saves list marks it Copy (hover "Never on
   the leaderboards"), it sends no figures and no achievement counts, and sharing it tells the server it is a
   sandbox, with the reason (copy), so it shows tagged Copy and only in Random (a real sandbox shows Sandbox). It plays as a normal game otherwise.
-- **What goes up with the tick**: the save as the game writes it, minus the Getting started card's progress, and the
-  game's name beside it (through the server's name filter on upload and on read, blanked if it fails; it names the
+- **What goes up with the tick** [T-3642]: the save as the game writes it, minus the Getting started card's progress and
+  each region's money days older than the last 120 (the network's own ledger stays whole), up to 4 MB gzipped, 128 MB
+  unpacked and a 32 MB header (the server's caps are the same as for a saved game's; a viewer's header is parsed
+  only up to 32 MB); the game checks what it made as a viewer's copy would, and a refusal on size reads "This network is too big to share.". With it goes the game's name beside it (through the server's name filter on upload and on read, blanked if it fails; it names the
   copy and is shown nowhere else). Account and device ids, playtime and settings are never in a save. Line and group names are, and
   only there (the drawing has none): Anita's inbox can download a reported share's save to read them.
 
@@ -1654,7 +1659,9 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   Loading is the one place with motion [T-647, T-677, T-2693, Anita; `ui/Spinner.tsx`]: on top of the card a
   drawn bunny rides a toy train in the theme's accent (104 px wide; wheels turn, the track's ties run
   by, the train chugs, the ears bob; each moving part a box of its own moved by a CSS transform, so its motion never
-  repaints the page, T-3160; paused under reduced motion; the card alone has it, T-2693 follow-up); a pill drawn as the map draws a train (a rim in a darker shade of the theme's accent
+  repaints the page, T-3160, and the browser keeps it moving while the page is busy; paused under reduced motion; the
+  card alone has it, T-2693 follow-up; a game the address names paints its card before the rest of the page is set up,
+  `main.ts`, T-5327); a pill drawn as the map draws a train (a rim in a darker shade of the theme's accent
   around a fill of it) runs around a 13 px ring leading the status tag's text and the diagram tag (a CSS
   turn of 1.1 s, nothing per frame; paused under reduced motion); a small ring turning (`.spin`, 1.2 s a turn, 8 px, grey) in place
   of each line's crowding dot per demand level in the line panel until the line has figures
@@ -1675,13 +1682,16 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   while they live (about 2.5 GB each after all of China), so this is the one way the last game's
   memory goes. The switch leaves the address bar, so reloading from there opens the start menu.
 - **A game too big for the device is refused** [T-1197; `game/memoryCheck.ts`]: before a saved game
-  opens (the start menu, Open, Open a file, Open as a copy), its zones (the save's opened zones, else its
-  slot's cities) give each solving worker's memory, 0.7 GB plus 1.2 GB per billion local trips a day
+  opens (the start menu, Open, Open a file, Open as a copy), the zones its stations are in (a file, which
+  has no slot: the save's opened zones) give each solving worker's memory, 0.7 GB plus 1.2 GB per billion local trips a day
   of those zones, and the whole game's, 1.5 GB plus 15 MB a zone plus the workers'. A worker over
   3.5 GB (a browser worker cannot pass 4) or, on a device reporting under 8 GB, a game over three
   quarters of it is refused: the start menu shows the reason over the saved games, and in a game a
   notice says it ("Not enough memory. This save needs about 4.3 GB and your device has about 4 GB.
-  This game works best on a computer.") [T-2545].
+  This game works best on a computer.") [T-2545]. Once the network is in, the zones it reaches (a
+  station within 4.5 km) are judged again, and a worker over 3.5 GB stops the load with the same reason
+  and Play without demand [T-4744]; a save's opened zones also keep every zone track crosses or a station
+  once reached, which no worker holds.
 - **The bar is three stages, each with its share** [T-1195, notes/T-1195.md; `game/loadBar.ts`]: the
   game, the city data and the solve each get the share of the bar their expected times give them,
   and the stage in hand moves inside its share by what has landed (bytes downloaded, packs open in
@@ -1706,10 +1716,12 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   bounded. Bounded is a solve's share of its wait by its workers' time left (`editLeftOf`): every unit still to run
   timed at this solve's own pace (a unit of its stage has ended on that worker) and none in hand past its time at
   that pace, the card's other stages done; and counted downloads (terrain). A bounded share runs the bar from where
-  it stands to the top in step with it; where the bound lapses (a unit over its time, the stretch after the last
-  unit until the figures show) the bar holds. The bar never goes back: when a bounded share falls (an estimate
-  grows) it keeps its place and the rest is spread over the rest of it, moving again with the next work done
-  [T-2552]. It is never full before the card goes, except after a
+  it stands to the top in step with it; where the bound lapses (a unit over its time, a wait for the next unit
+  longer than what the units have left, the stretch after the last unit until the figures show) the bar holds, and
+  the time left adds a fifth of the overrun so far [T-4359]. The bar never goes back: when a bounded share falls (an
+  estimate grows) it keeps its place and the rest is spread over the rest of it, moving again with the next work done
+  [T-2552]; the status tag's wait ends at a final that covers every edit made, so a solve still running then (the same
+  network solved again) starts its own bar from empty [T-4359]. It is never full before the card goes, except after a
   cached result [T-2574]: once the load's network is found in the cache (its zones, build, workers and flags match,
   its packs' digests still to come), the stages are the game, the packs' download and the result's showing (1.5 s
   once the network and packs are in), with nothing opened or solved; the bar keeps its place and runs from there, the
@@ -1725,8 +1737,11 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
   the first one in gives the round's length (times the waves' ratio, which the round before measures; the
   first round's setup in the workers counted once, and a later round's first period in under half a wave's
   expected time, one that has converged, not counted) [T-2552];
-  a round past that is guessed to go on as long per wave as it has so far. It shows once the game's
-  network is in (from the start when the slot's last load is remembered). It counts down with the
+  a round past that is guessed to go on as long per wave as it has so far. It shows once the save's
+  built stations are read (the clock worker sends them as soon as the save is decoded, `stationsAhead`;
+  until the network is in, the solve model takes a station for a line stop and one zone until the
+  stations' reach is known) [T-5327], or once the network is in, or from the start when the slot's last
+  load is remembered. It counts down with the
   clock and drops to a lower estimate at once; it never climbs by degrees: an estimate over 1.4 times
   the count and 10 s more replaces it in one step, and under 5 s a higher estimate of 5 s or more does
   too. Under 5 s "A few seconds left", under 55 s "About 40 s left" in tens of seconds, under 90 s
@@ -1744,7 +1759,10 @@ server `trainworld_community.go`, its `docs/trainworld-api.md` "Community"; note
 - **A city loading later** (a pan, construction reaching it) holds nothing and has no card: the
   status says "Loading data" with a thin bar after it, its hover naming the cities and step
   ("Loading Boston, 37%. Loading city data"); in a narrow bar the thin bar goes first, then the
-  text ends in an ellipsis.
+  text ends in an ellipsis. It ends once the cities' packs are open, except a city with no figures on the map yet,
+  which waits for the solve that gives it some; a city with figures (from a look at it: zones open bare first) is
+  then in the calculation the status shows as calculating trips [T-4359]. A zone's own bar says "Loading city data"
+  only until its packs are open, then "Calculating trips".
 - **Terrain on its way** [T-2613, notes/T-2613.md]: after a city's "Loading data" and before every
   case below, the status says "Downloading terrain…" with the spinner once a terrain download has
   been on its way 1.5 s (the clock worker's terrain classes, water masks or world water, or the hill

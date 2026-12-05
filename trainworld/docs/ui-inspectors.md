@@ -51,9 +51,11 @@ where some are), the bands breaking at 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 7
 the bottom, Inter-city trips, being the trips to other places, on top; University with School); its hover lists each
 purpose that shows as 0.1% or more, then "All". The choice stays from one zone to the next until the game closes.
 Then the top three destinations. While the
-zone still loads (its bar on the map, T-421), To other places and the destinations wait, "Calculating demand" in
-their place; its Trips within and its graph show as soon as it has figures of its own (a round of its cluster
-during a load, T-2453), "Calculating demand" alone before that [T-2500]. Then, for
+zone still loads (its bar on the map, T-421), or the figures shown have no market yet while a market pack is on its
+way (a city selection opens its zone's; any market's rows hold every place's trips, so its own pack is not waited
+for, T-4502), To other places and the destinations wait, "Calculating trips" in their place; its Trips within and
+its graph show as soon as it has figures of its own (a round of its cluster during a load, T-2453), "Calculating
+trips" alone before that [T-2500]. Then, for
 a zone with a built station: **By purpose**, the purpose bar of the
 inspectors (`PurposeSplit`, no key) over the boardings at the zone's stations on every line;
 **Top lines**, the five lines with most boardings at the zone's stations today
@@ -135,7 +137,8 @@ purpose filter the purpose drawn is ringed in the bar.
   (once solved but not yet counted by the boarding account, or a new line's first estimate). A line already
   running keeps its last settled riders, fares and profit while it is pending, and the clock pays it its last
   settled fare income, until its new riders land [T-2773, `settled` in game/today.ts, `settledIncome` in
-  workers/clockClient.ts]: a half-done answer never shows or books a dip. With none,
+  workers/clockClient.ts]: a half-done answer never shows or books a dip. A new line has nothing settled: it shows and
+  is paid the fares of the riders it shows at each stage [T-4615]. With none,
   for a line that never had riders, the label stands alone. A group's row takes the label of its
   lines, "calculating..." first, and adds up the figures its rows show. The line inspector's counts
   block shows the same figure with its other figures, the label at the right of its heading and the
@@ -690,10 +693,7 @@ spinner on a level with buses while demand loads, the BRT row (T-3907, T-3944): 
 takes them out, or takes built ones away with nothing refunded) and "BRT", with "Construct for $X" beside it while a
 constructed line's lanes are in the blueprint; its hover the name, the floor, the price a km in town with the route's km
 in town and the upkeep a km there, the km another BRT line already has lanes on (T-3378), what the new lanes cost
-until built, and what a click does. On a constructed BRT line "Busiest lane" (its fullest stretch of lane now, "48/100 buses
-per hour", red at 100 with a hover), and the average speed. No track limits (T-2919), but a BRT line's lanes limit it as
-track does (T-3378): its headways red past its share, and under the rows a full lane's alert ("BRT lane near X is full")
-with the buses held out of service a row. Stops: the ends and the
+until built, and what a click does. Under it sits the average speed. No track limits (T-2919, T-4381: BRT lanes have no buses-per-hour cap either). Stops: the ends and the
 train stations met, the stops between folded into one row each ("8 street stops"), in the line panel's order (north or
 west end on top) with its stop times (the time from the stop on top after each name, "12m30s").
 The counts block, headingless as the line panel's: riders by purpose, Changing to trains (riders a day changing between this bus and any rail

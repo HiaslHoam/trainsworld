@@ -31,6 +31,7 @@ import { accountVersion, packArrivals, packRiders } from "../game/boarding";
 import { ask, designSpeed, guideFinished, lineDraft, marketOff, selection, tool } from "../game/ui";
 import { modelStopped } from "../game/modelStopped";
 import { afterStopEdits, flipSites, rightHand, say, setEditSink, stopsQueued, world, worldIsRows } from "../game/world";
+import { money } from "../game/format";
 import { ascendingBy, checkPatches, freshNow, noteSide, noteStep, sameBuilt } from "../game/worldDiff";
 import { timed } from "../game/stepTimes";
 import type { LineInput, LineStats, RowFigs, StationInput, StopOnly, TrackEdge, TrackNode, WorldView } from "../game/types";
@@ -910,9 +911,29 @@ function toStartMenu() {
 }
 /** T-988: the page goes to the start menu, the game in hand saved and let go first; `then` runs just
  * before the reload, and only if the game could be saved. */
-export function leaveToMenu(then: () => void) {
+export function leaveToMenu(then: () => void, tolerant = false) {
   const go = () => { then(); toStartMenu(); };
-  if (current) void leaveViewed().then((ok) => { if (ok) current?.leave(undefined, go); });
+  if (current) void leaveViewed().then((ok) => { if (!ok) return; if (tolerant) saveOrGo(go); else current?.leave(undefined, go); });
+  else go();
+}
+/** T-4408: a failed load's Try again: the page reloads once the game in hand is saved (`saveOrGo`). */
+export function reloadAfterSave() {
+  saveOrGo(() => location.reload());
+}
+/** T-4408: the failure screen's buttons must never do worse than a plain reload: the game is saved through `leave()`
+ * only if the worker can hear it, and `go` runs at once if the save fails (its notice is up) or after 10 s of no answer. */
+const SAVE_WAIT_MS = 10_000;
+function saveOrGo(go: () => void) {
+  if (!current?.canLeave) return go();
+  let gone = false;
+  const once = () => { if (!gone) { gone = true; go(); } };
+  current.leave(undefined, once, undefined, once);
+  setTimeout(once, SAVE_WAIT_MS);
+}
+/** T-4408: `go` runs once the game in hand is saved through `leave()`; `failed` runs instead if it could not be (the
+ * notice is up). With no game running yet, `go` runs at once. */
+export function saveThen(go: () => void, failed?: () => void) {
+  if (current?.running) current.leave(undefined, go, undefined, failed);
   else go();
 }
 /** T-1197: whether the save fits in this device's memory; if not the player is told why. `then` runs if it does. */
@@ -1003,10 +1024,18 @@ class Newest<Q, A extends unknown[]> {
   }
 }
 
+/** T-4725: the download of the worker files the clock worker starts from (workers/workerWarm.ts, set by main.ts: it names
+ * the files by URL, and a module of the demand code's graph naming the track WASM would put it in the demand cache's key);
+ * null when they are in, else why not */
+let filesGate: (demand: boolean) => Promise<string | null> = async () => null;
+export const setFilesGate = (f: typeof filesGate) => { filesGate = f; };
+
 /** T-2710: the waits before each new start of a clock worker whose script did not download (as wasmInit.ts's) */
 const BOOT_WAITS_MS = [1_000, 4_000];
 /** T-4072: how long a clock worker's script may take to come (twice), and its WASM to run once it has, while the
- * page is visible: the script is a few hundred KB and the WASM 2.5 MB, so these allow a very slow connection */
+ * page is visible. T-4725: the files are in the browser's cache before the worker is made (workers/workerWarm.ts, which
+ * judges the download by its silence), so these only catch a worker that starts and does not finish; the time counts
+ * from the worker's making */
 const BOOT_LIMIT_MS = 60_000, READY_LIMIT_MS = 180_000, START_WATCH_MS = 5_000;
 
 export class ClockClient {
@@ -1031,7 +1060,7 @@ export class ClockClient {
       `trips ${Number.isNaN(this.tripsAt) ? "none yet" : Math.round((now - this.tripsAt) / 1000) + "s ago"}`, // i18n-ignore
       `status ${clockWorkerStatus.peek()}`,
       // T-4072: whether the worker started and its script came, and its game load's last step until the game is in
-      !this.worker ? "worker not started" : !this.booted ? `worker script not in after ${Math.round((now - this.spawnAt) / 1000)}s${this.respawned ? " (started again)" : ""}` : "", // i18n-ignore
+      !this.worker ? (this.starting ? "worker waiting for its files" : "worker not started") : !this.booted ? `worker script not in after ${Math.round((now - this.spawnAt) / 1000)}s${this.respawned ? " (started again)" : ""}` : "", // i18n-ignore
       !world.peek() && clockStepNow() ? `load step ${clockStepNow()}` : "", // i18n-ignore
       ground.pending ? `ground pending ${ground.pending}` : "", // i18n-ignore
       this.groundWhy.length ? `ground failed ${this.groundWhy.join(", ")}` : "", // i18n-ignore
@@ -1120,10 +1149,18 @@ export class ClockClient {
   /** Start the worker on the game chosen (T-677: the start menu's pick, or the URL's). Messages
    * posted before this wait and follow the worker's init. */
   start(choice: GameChoice) {
-    if (this.worker) return;
-    this.spawnWorker();
+    if (this.worker || this.starting) return;
+    this.starting = true;
     this.watchStart();
-    noteLoad("clock worker started");
+    // T-4725: the worker is made once its script and WASM are in the browser's cache; a download that gives up (45 s with
+    // no byte, three tries) fails the load now
+    noteClockStep("files downloading"); // i18n-ignore: diagnostics, not shown to players
+    void filesGate(!choice.noTrips).then((why) => {
+      if (why) return this.failed(why, "timeout");
+      noteClockStep("files in"); // i18n-ignore: diagnostics, not shown to players
+      this.spawnWorker();
+      noteLoad("clock worker started"); // i18n-ignore: diagnostics, not shown to players
+    }).catch((err) => this.failed(err instanceof Error ? err.message : String(err)));
     const q = new URLSearchParams(location.search);
     const fresh = !!choice.fresh;
     // T-320: a check or stress page never writes over a saved game
@@ -1151,6 +1188,8 @@ export class ClockClient {
   private spawnAt = 0;
   private respawned = false;
   private wasmReady = false;
+  /** T-4725: start() ran; the worker follows once its files are downloaded */
+  private starting = false;
   /** T-4072: the worker's start watched while the page is visible: a script not in after BOOT_LIMIT_MS starts it once
    * more; not in again, or its WASM not running READY_LIMIT_MS after the script, the load fails saying the game's
    * files did not finish downloading (Safari 17.6 players sat 13 minutes on silent workers). `?startMs=N` sets both
@@ -1158,12 +1197,13 @@ export class ClockClient {
   private watchStart() {
     const q = new URLSearchParams(location.search), n = Number(q.get("startMs"));
     const bootLimit = n > 0 ? n : BOOT_LIMIT_MS, readyLimit = n > 0 ? n : READY_LIMIT_MS;
-    let waited = 0, last = performance.now();
-    const firstSpawn = this.spawnAt;
+    let waited = 0, last = performance.now(), firstSpawn = 0;
     const timer = setInterval(() => {
       const now = performance.now(), step = now - last;
       last = now;
       if (this.wasmReady || world.peek() || clockWorkerStatus.peek().startsWith("failed")) return clearInterval(timer);
+      if (!this.worker) return; // its files are still downloading
+      firstSpawn ||= this.spawnAt;
       // a hidden or frozen page counts no wait (its downloads may be held)
       if (document.visibilityState !== "visible" || step > 3 * START_WATCH_MS) return;
       waited += step;
@@ -1253,8 +1293,9 @@ export class ClockClient {
     let lastIncome: { per: number[][]; rides: number[][]; lines: IncomePost[] } | null = null;
     // T-2848: bumped after a rebuild, which cleared the worker's figures for a network that gets no new solve
     const resend = signal(0);
-    // T-2773: a line whose riders are being worked out again is paid what it last earned settled, not a
-    // half-done answer's (a local solve reads a long line far low): its entries stand in for the new ones
+    // T-2773: a line already running whose riders are being worked out again ("change") is paid what it last earned
+    // settled, not a half-done answer's (a local solve reads a long line far low): its entries stand in for the new ones.
+    // T-4615: a new line ("build") has nothing settled to stand in, so it is paid on the figures its riders and load show
     const settledIncome = new Map<string, { perHour: number[]; rides: number[] }[]>();
     /** T-4284: each line's entry, kept while the money it was made from is the same objects (an edit's lines make new ones) */
     let incomeEntries = new Map<string, { refs: (LineMoney | undefined)[]; was: unknown; entry: IncomePost }>();
@@ -1269,7 +1310,7 @@ export class ClockClient {
       for (const id of [...settledIncome.keys()]) if (!live.has(id)) settledIncome.delete(id);
       const next: typeof incomeEntries = new Map(), lines: IncomePost[] = [];
       for (const id of ids) {
-        const was = settledIncome.get(id), held = pend.has(id) && !!was;
+        const was = settledIncome.get(id), held = pend.get(id) === "change" && !!was;
         const e = incomeEntries.get(id);
         let same = !!e && e.was === (held ? was : null);
         for (let d = 0; same && d < inc.length; d++) if (e!.refs[d] !== inc[d].lines.get(id)) same = false;
@@ -1449,8 +1490,16 @@ export class ClockClient {
   get fitPending() { return this.fitNext; }
   /** T-1196: what to do once the worker has saved and let go of the game in hand */
   private onLeft: (() => void) | null = null;
-  leave(pending: PendingLoad | undefined, then: () => void, instead?: ToClock) {
-    if (this.onLeft) return;
+  private onLeftFailed: (() => void) | null = null;
+  leave(pending: PendingLoad | undefined, then: () => void, instead?: ToClock, failed?: () => void) {
+    if (this.onLeft) {
+      // a leave is on its way: this one's end follows it (a slot switch's own then may already navigate)
+      const first = this.onLeft, firstFailed = this.onLeftFailed;
+      this.onLeft = () => { first(); then(); };
+      this.onLeftFailed = () => { firstFailed?.(); failed?.(); };
+      return;
+    }
+    this.onLeftFailed = failed ?? null;
     // a worker that never started has no game to keep
     if (!this.worker) return then();
     this.onLeft = then;
@@ -1460,6 +1509,8 @@ export class ClockClient {
   }
 
   get running() { return !!this.worker; }
+  /** the worker's script is in, so a leave posted now is heard (T-4408) */
+  get canLeave() { return !!this.worker && this.booted; }
 
   private posts = 0;
   private readsOut = new Map<string, { posts: number; p: Promise<Float64Array> }>();
@@ -1869,6 +1920,9 @@ export class ClockClient {
         liveMoney.value = { cash: msg.cash, today: msg.today, hour: msg.hour, regions: msg.regions };
         pendingTaken(this.orderOf(msg), { money: true });
         break;
+      case "trainsBought":
+        say(t("clockClient.trainsBought", { vehicle: msg.vehicle, price: money(msg.cost * 1e6) }));
+        break;
       case "opened":
         // T-975: a save older than its start zone shows the realm it opens in
         setGameStart(msg.start ?? (msg.zones === null && viewedZone.peek() ? activeCity.peek() : null));
@@ -1960,9 +2014,9 @@ export class ClockClient {
         toStartMenu();
         break;
       case "left": {
-        const then = this.onLeft;
+        const then = this.onLeft, failed = this.onLeftFailed;
         this.onLeft = null;
-        if (msg.error) say(workerText(msg.error), true);
+        if (msg.error) { say(workerText(msg.error), true); failed?.(); }
         else { askBeforeLeaving(false); then?.(); }
         break;
       }

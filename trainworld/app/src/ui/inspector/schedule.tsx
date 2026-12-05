@@ -29,6 +29,7 @@ import { demandView, lineFiguresIn } from "../../game/demand";
 import { AUTO_SLACK, autoTrainsFor, headwayFromMinutes, nextHeadway, pairRows, refusedForCash, restHeadwayStep, restRowTphShown, rowCount, rowHeadwayShown, rowTrainsShown, rowWeekendShown, knock, setHours, setRowAuto, setRowCount, setRowHeadway, setRowWeekendCount, setRowWeekendShare, setWeekendShareAll, stepRowCount, stepRowHeadway, stepRowWeekendCount, stepRowWeekendHeadway, trainCap, typeRowWeekendHeadway, world, MAX_TYPED_VEHICLES, WEEKEND_SHARE_STEP } from "../../game/world";
 import { Row, Segmented, shakeEl, Stepper } from "../widgets";
 import { demandPending, Spinner } from "../Spinner";
+import { composing } from "../keys";
 
 /** A demand level's name, capitalised: "High". */
 export const demandLabel = (d: Demand): string => t("schedule.demandName", { demand: d });
@@ -154,7 +155,7 @@ function LevelCells({ l, st, lev, auto, limits }: { l: LineInput; st: LineStats;
   if (!auto) {
     const over = limit !== null && counts[lev] > 0 && counts[lev] - trip / limit.s > 0.01;
     // T-3333: a line on both pairs: its hidden twin's trains an hour too
-    const tph = countPending ? (trip > 0 ? (counts[lev] * 3600) / trip : 0) : rowTph(l, st, lev);
+    const tph = counts[lev] <= 0 ? 0 : countPending ? (trip > 0 ? (counts[lev] * 3600) / trip : 0) : rowTph(l, st, lev);
     // T-3165: one train more than the track lets run, so one is held and the held messages show
     const cap = trainCap(st, trip, limit?.capS ?? null);
     const full = counts[lev] >= cap;
@@ -365,7 +366,7 @@ export function Schedule({ l, st, limits = NO_LIMITS, crowd = null, canAuto = tr
         </tr>
         {!weekends && f.rows.map((_, r) => {
           // T-1783: no dot on a row with no vehicles
-          const dot = st.status === "running" && (rowTrainsShown(l.id) ?? f.settled)[r] > 0;
+          const dot = st.status === "running" && !(auto && auto[r] <= 0) && (rowTrainsShown(l.id) ?? f.settled)[r] > 0;
           const p = dot && crowd && lineFiguresIn(demandView.value, l.id, stops) ? crowd : null;
           return (
             <tr class={r === now ? "now" : ""}>
@@ -429,7 +430,7 @@ function DaySections({ l, st, now, limits, crowd, auto, flip, hours }: { l: Line
           {f.rows.map((_, lev) => {
             const shown = row === 0 ? rowTrainsShown(l.id) ?? f.settled : rowWeekendShown(l.id)?.counts ?? f.settled;
             // T-1783: no dot on a row with no vehicles that day
-            const dot = st.status === "running" && shown[lev] > 0;
+            const dot = st.status === "running" && !(row === 0 && auto && auto[lev] <= 0) && shown[lev] > 0;
             const c = crowdOf(row);
             const p = dot && c && lineFiguresIn(demandView.value, l.id, stops) ? c : null;
             return (
@@ -488,6 +489,7 @@ function HoursBox({ l, st, n, r, onShort }: { l: LineInput; st: LineStats; n: nu
         : <input class="v typing" ref={open} value={draft} aria-label={label}
           onInput={(e) => setDraft(e.currentTarget.value)} onBlur={commit}
           onKeyDown={(e) => {
+            if (composing(e)) return;
             if (e.key === "Enter") commit();
             if (e.key === "Escape") { done.current = true; setDraft(null); }
           }} />}

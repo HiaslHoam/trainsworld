@@ -285,11 +285,13 @@ export function setWeekendCount(id: LineId, demand: Demand, want: number, most: 
   return true;
 }
 
-/** A weekday headway at a weekend percent, to a whole minute from a minute up (sim `weekend_headway`). */
+/** A weekday headway at a weekend percent, to a whole minute from a minute up, and at 100% or under never
+ * shorter than the weekdays' (sim `weekend_headway`). */
 export function weekendHeadwayAt(headwayS: number, share: number): number {
   if (!(headwayS > 0) || !(share > 0)) return 0;
   const raw = Math.floor((headwayS * 100) / share);
-  return raw >= 60 ? Math.floor(raw / 60) * 60 : Math.max(1, raw);
+  const tidy = raw >= 60 ? Math.floor(raw / 60) * 60 : Math.max(1, raw);
+  return share <= 100 ? Math.max(tidy, headwayS) : tidy;
 }
 
 /** The trains an hour the weekends' row shows at level `lev` with `n` trains. On a headway line it
@@ -298,6 +300,7 @@ export function weekendHeadwayAt(headwayS: number, share: number): number {
  * rate (`restTph`) is a decimal wherever the train count cannot hit the headway, and the round
  * trip over a count still on its way is another; neither is shown there (T-3603). */
 export function restTphShown(id: LineId, st: LineStats, lev: number, n: number): number {
+  if (!(n > 0)) return 0;
   const trip = st.roundTripByLevel[lev];
   const wk = weekendShown(id), auto = headwayShown(id);
   if (n > 0 && wk) {
@@ -379,18 +382,7 @@ export function setWeekendShareAll(share: number): void {
   void edit({ op: "weekendShareAll", share: s });
 }
 
-/** The most vehicles a count is raised to per level, when the track sets no lower limit (T-3152). */
-export const MAX_TYPED_VEHICLES = 1000;
-
-/** T-3165: the most a hand-set count can be at a level: the whole trains the track lets run (the
- * round trip over its shortest headway `limitS`, a loop's even, one at least) plus one step, so one
- * train is held and the held messages and red headway show. 1000 with no limit. */
-export function trainCap(st: Pick<LineStats, "loop" | "oneWay">, tripS: number, limitS: number | null): number {
-  const k = loopHalves(st) ? 2 : 1;
-  if (!limitS || !(tripS > 0)) return MAX_TYPED_VEHICLES;
-  const room = Math.floor(tripS / limitS + 0.01);
-  return Math.min(MAX_TYPED_VEHICLES, Math.max(k, room - (room % k)) + k);
-}
+export { MAX_TYPED_VEHICLES, trainCap } from "./types";
 
 /** The step of a line's train count: 2 on a loop run both ways, whose trains are half each way (T-798). */
 export function trainStep(id: LineId): number {
@@ -864,6 +856,7 @@ export function stepRowWeekendCount(id: LineId, row: number, by: number, most: n
 
 /** The trains an hour a line's weekend row `row` shows with `n` trains (`restTphShown`). */
 export function restRowTphShown(id: LineId, st: LineStats, row: number, n: number): number {
+  if (!(n > 0)) return 0;
   const r = st.rows;
   if (!r) return restTphShown(id, st, row, n);
   const trip = r.roundTrip[row], wk = rowWeekendShown(id), auto = rowHeadwayShown(id);

@@ -24,7 +24,8 @@ import init, { DemandApi, EverydayApi, IntercityApi, MarketPacks, day_factors, d
 import { shareCode } from "../game/corridorShares";
 import { CITIES, REGISTRY, cityById, cityToMarket, cityToWorld, lonLatToCity, marketWorld, setWorldFrame, widenBox, worldToCity, worldToLonLat, zoneBox, type CityId } from "../game/cities";
 import { loadAttractions, type Attraction } from "../game/attractions";
-import { initWasm } from "./wasmInit";
+import demandWasmUrl from "../wasm/demand/sim_bg.wasm?url";
+import { initWasm, initWasmWithMax } from "./wasmInit";
 import { EVERYDAY_KEYS, EVERYDAY_NAMES } from "../game/purposes";
 import { PERIODS, TIMES_PER_STOP } from "../game/periods";
 import { DEMAND_DAYS } from "../game/days";
@@ -976,7 +977,7 @@ class Work {
     this.send(false);
   }
   send(busy: boolean) {
-    sendMessage({ kind: "work", version: this.version, stage: this.stage, busy, done: [...this.done], of: [...this.of], unitMs: [...unitMsLast], left: [...this.left], blind: [...this.blind], cur: busy ? this.cur : null, curSize: busy ? this.curSize : 0, sizeMs: [0, 1].map((s) => (this.sized[s] > 0 ? this.sizedMs[s] / this.sized[s] : 0)) as [number, number], blindLate: [...this.blindLate], viewBlindLate: [...this.viewBlindLate], curLate: busy && this.curLate, sizeMsLate: [0, 1].map((s) => (this.sizedLate[s] > 0 ? this.sizedLateMs[s] / this.sizedLate[s] : 0)) as [number, number], ran: [...this.ran], ranExp: [...this.ranExp], ranN: [...this.ranN], viewLeft: [...this.viewLeft], viewBlind: [...this.viewBlind], curView: busy && this.curView, leftQ: [...this.leftQ], ranQ: [...this.ranQ], expQ: [...this.expQ], nQ: [...this.nQ], curQ: busy ? this.curQ : -1 });
+    sendMessage({ kind: "work", version: this.version, stage: this.stage, busy, done: [...this.done], of: [...this.of], unitMs: [...unitMsLast], left: [...this.left], blind: [...this.blind], cur: busy ? this.cur : null, curSize: busy ? this.curSize : 0, sizeMs: [0, 1].map((s) => (this.sized[s] > 0 ? this.sizedMs[s] / this.sized[s] : 0)) as [number, number], blindLate: [...this.blindLate], viewBlindLate: [...this.viewBlindLate], curLate: busy && this.curLate, sizeMsLate: [0, 1].map((s) => (this.sizedLate[s] > 0 ? this.sizedLateMs[s] / this.sizedLate[s] : 0)) as [number, number], sizedLate: [...this.sizedLate], ran: [...this.ran], ranExp: [...this.ranExp], ranN: [...this.ranN], viewLeft: [...this.viewLeft], viewBlind: [...this.viewBlind], curView: busy && this.curView, leftQ: [...this.leftQ], ranQ: [...this.ranQ], expQ: [...this.expQ], nQ: [...this.nQ], curQ: busy ? this.curQ : -1 });
   }
 }
 let work: Work | null = null;
@@ -1339,7 +1340,13 @@ onmessage = (e: MessageEvent<ToDemand>) => {
     opening = opening.then(async () => {
       try {
         const t0 = performance.now();
-        [, attractions] = await Promise.all([initWasm(() => init(), "demand worker"), loadAttractions()]); // i18n-ignore
+        let maxMemBytes: number | undefined;
+        [maxMemBytes, attractions] = await Promise.all([
+          msg.maxMemory
+            ? initWasmWithMax(demandWasmUrl, msg.maxMemory, (module_or_path) => init({ module_or_path }), "demand worker").then((r) => r.maxBytes) // i18n-ignore
+            : initWasm(() => init(), "demand worker").then(() => undefined), // i18n-ignore
+          loadAttractions(),
+        ]);
         if (msg.heapStep) set_heap_step(msg.heapStep);
         const t1 = performance.now();
         aux = !!msg.aux;
@@ -1359,7 +1366,7 @@ onmessage = (e: MessageEvent<ToDemand>) => {
         const t2 = performance.now();
         const warmMs = warmUp() + everydayWarmMs;
         started = true;
-        sendMessage({ kind: "ready", cityInfo, wasmMs: t1 - t0, openMs: t2 - t1, warmMs, periods: Array.from(demand_periods()), days: Array.from(day_factors()), memBytes: wasm_memory_bytes(), heap: heap() });
+        sendMessage({ kind: "ready", cityInfo, wasmMs: t1 - t0, openMs: t2 - t1, warmMs, periods: Array.from(demand_periods()), days: Array.from(day_factors()), memBytes: wasm_memory_bytes(), ...(maxMemBytes !== undefined ? { maxMemBytes } : {}), heap: heap() });
       } catch (err) {
         failed(err);
       }
@@ -3115,10 +3122,12 @@ async function run() {
       const books: LocalBooks = { keptOf, localExp, inView };
       const groupView = (g: number) => !ahead || g === 0;
       const planWhole = (c: JobCluster) => { for (const q of mine) for (let r = 0; r <= job.rounds; r++) work!.plan(1, 1, roundExp(c, q, r), inView(c, 1), q, roundSize(c, r)); };
-      // (a load's rounds on the real North America save took 50, 46, 46 and 43 s: a flat decay, not the edits' 0.75)
-      // (T-4343: a later round took 0.4 of the first on New York, 0.26 on all-China and 0.8 on Japan, flat across the rounds: the page sends this browser's last ratio)
+      // (T-4343, T-4211: the later crowding rounds average `later` of the first round's time, decaying by ROUND_DECAY each round
+      // as crowding settles — NYC 1 worker: 37, 27.5, 18 s against 55 s for round 0; normalized so the total late size keeps `later`'s scale)
       const later = job.later ?? 0.5;
-      const sizeB = (c: JobCluster, r: number) => c.pops.length * (r === 0 ? 1 : later);
+      let decayMean = 1;
+      if (job.rounds > 0) { let s = 0; for (let i = 0; i < job.rounds; i++) s += ROUND_DECAY ** i; decayMean = s / job.rounds; }
+      const sizeB = (c: JobCluster, r: number) => c.pops.length * (r === 0 ? 1 : (later * ROUND_DECAY ** (r - 1)) / decayMean);
       if (work && job.barrier) {
         groups.forEach((late, g) => { for (const c of late) for (const q of units) for (let r = 0; r <= job.rounds; r++) work!.plan(1, 1, roundExp(c, q, r), groupView(g), q, sizeB(c, r), r > 0); });
         work.send(false);
