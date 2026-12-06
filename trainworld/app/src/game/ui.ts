@@ -95,6 +95,8 @@ export interface DisplaySettings {
   currency: Currency;
   /** T-381: demand workers by the old rule (half the threads less one, up to 5); read at the next load */
   moreCores: boolean;
+  /** T-5382: tiles each map source keeps off screen (map/tileCache.ts), null for Auto (fewer on a phone) */
+  tileCache: number | null;
   /** T-826: the clock keeps running while the page is hidden (game/clock.ts) */
   runInBackground: boolean;
   /** T-3427: edits made while the game is paused start a demand solve; off, one solve covers them once
@@ -174,6 +176,7 @@ const DEFAULT_DISPLAY: DisplaySettings = {
   usUnits: false,
   currency: defaultCurrency(),
   moreCores: false,
+  tileCache: null,
   runInBackground: false,
   recalcWhilePaused: true,
   projection: "flat",

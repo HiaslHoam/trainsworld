@@ -822,9 +822,6 @@ export interface ClockBus {
   newM: number;
   /** T-3378: its part of the lanes' upkeep, road metres (a lane two lines share, half each); 0 off BRT */
   laneM: number;
-  /** T-3378: per demand period, buses an hour one way on its fullest stretch of BRT lane (0 with none), then the
-   * most a lane takes */
-  laneLoad: number[];
   /** T-2891: while `hand`, the stations the route can stop at, a stop or not */
   reach: { node: number; x: number; y: number; lng: number; lat: number }[];
   /** `route` and `street` as longitude, latitude pairs, flat */
@@ -1130,6 +1127,9 @@ export type FromClock =
   /** T-284: the cash and today's ledger as fares land and running costs drain, several times a wall
    * second while the clock runs; the rest of MoneyState comes with "money" when an hour turns */
   | { kind: "cash"; cash: number; today: MoneyState["ledger"][number]; hour: HourLedger; regions: RegionNow }
+  /** T-4272: trains bought for a click's services once they were worked out, after its answer: what they cost, US$M, and
+   * what they were ("train" when of several kinds), for the page's notice */
+  | { kind: "trainsBought"; cost: number; vehicle: import("../game/vehicle").Vehicle }
   /** a game was loaded or started (`from`), at game time `clock`; a failed import says why in
    * `error` and changes nothing;
    * `frame`: the game now in the worker; `converted`: its save was in an older frame and was

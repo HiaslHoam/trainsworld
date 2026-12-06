@@ -37,7 +37,6 @@ import { drawnEdgesOf } from "./map/lineAhead";
 import type { NetworkBuffers } from "./map/network";
 import { hiddenLevels, hiddenLines, hideBlueprints, hideBlueprintsView, hideBuses, levelBits } from "./game/lineVisibility";
 import { setBlueprintsHidden, setHidden } from "./map/visibility";
-import "./game/capLoad";
 import { removeThing, setTrackHider } from "./game/remove";
 import { redo, undo } from "./game/fareUndo";
 import { followTrack } from "./game/trackZones";
@@ -125,6 +124,7 @@ import { mountKeepDot } from "./ui/KeepDot";
 import { startTips } from "./ui/tip";
 import { startModded } from "./game/modded";
 import { setupDone, startLoadingGate } from "./ui/LoadingScreen";
+import { afterPaint } from "./game/busy";
 import { choosing, lastLoadDied, loadCannotFinish, loadGraphicsGone, loadNoSimd, loadNoWebgl2, onGraphicsGone, startGameWait, startWithoutTrips, waitKey } from "./game/loading";
 import { webgl2State } from "./map/webgl2";
 import { hasWasmSimd } from "./map/wasmSimd";
@@ -136,7 +136,9 @@ import { startCoop, watchCoopClock } from "./game/coop";
 import { viewStart } from "./ui/locate";
 import { enterGame, fitAhead, startOpenFit } from "./ui/locate";
 import { realmsAhead } from "./game/realms";
-import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, retryGround, saveSlotsState } from "./workers/clockClient";
+import { ClockClient, clockWorkerStatus, manageSaveSlot, onNetAhead, onNetworkSnapshot, onSaveRoom, onStationsAhead, retryGround, saveSlotsState, saveThen, setFilesGate } from "./workers/clockClient";
+import { warmWorkerFiles, workerFilesIn } from "./workers/workerWarm";
+import { t } from "./i18n";
 import { demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
 import { startDemandViews, viewStats } from "./map/demandViews";
 import { startTripView } from "./map/tripView";
@@ -197,13 +199,27 @@ if (!hasWasmSimd()) {
 const lastDied = lastLoadDied();
 const urlChoice = lastDied ? retryDiedLoad() : choiceFromUrl();
 if (lastDied && !urlChoice) loadCannotFinish(outOfMemoryText(), true);
+setFilesGate(workerFilesIn); // T-4725
+// T-4725: an error while the game starts (a worker the browser refuses, say) ends the load with its message at once,
+// not after the loading card's quiet time with the wrong cause
+const startFailed = (err: unknown) => {
+  console.error(err);
+  loadCannotFinish(t("loadingScreen.pageStopped", { reason: err instanceof Error ? err.message : String(err) }), true);
+};
 // Demand pool (T-026) first: its downloads and pack opening are the longest part of startup, so
 // they start before the map is set up (T-172). The clock worker's network snapshots go to
 // `submitNetwork` below (workers/demandClient.ts); `?demandTest=1` solves T-005's hand-made
 // network instead.
+// T-4725: the pool starts once the worker files are in the browser's cache (workers/workerWarm.ts), so a slow line
+// is not made slower by workers asking for them again; the clock worker's start reads the same outcome and reports a
+// failure
 const startDemandPool = (newGame: boolean) => {
-  startDemand(HOME_CITY, newGame);
+  workerFilesIn().then((why) => { if (!why) startDemand(HOME_CITY, newGame); }).catch(startFailed);
 };
+// T-5327: a game named by the address shows its loading card, the bunny moving, before the rest of the setup (the map,
+// the overlay and the panels hold the page another half second); waited for before the demand pool and the clock
+// worker start, so they still find the page set up as they always have
+if (urlChoice) await new Promise<void>((done) => afterPaint(done));
 if (urlChoice) {
   startGameWait(waitKey(urlChoice), urlChoice);
   // T-3851: a network opened without calculating trips starts no demand pool at all
@@ -231,7 +247,8 @@ map.getContainer().appendChild(demandStoppedRoot);
 // the notices below can fire before the clock client exists (the graphics lost while the game loads): nothing to save then
 let earlyClient: ClockClient | null = null;
 const saveGame = () => earlyClient ? earlyClient.saveBeforeReload() : Promise.resolve();
-retryLoadsInPage(saveGame); // T-3933: a load the page sees run out of memory opens again with fewer workers
+// T-4408: through the slot switch's own save, which waits for the write and says if it failed
+retryLoadsInPage(() => new Promise<void>((done, fail) => (earlyClient ? saveThen(done, fail) : done()))); // T-3933: a load the page sees run out of memory opens again with fewer workers
 render(h(DemandStopped, { save: saveGame }), demandStoppedRoot);
 // T-3582: the browser refused the page graphics mid-game: the game is saved before the player restarts the browser
 onGraphicsGone(() => { void saveGame(); });
@@ -914,17 +931,24 @@ onNetAhead(netAhead);
 // ---- T-677: the start menu; the pick starts demand, then the clock worker, in startup's order ----
 // T-3643: after a died load the failure screen is the page; the menu would draw over it (same layer), and
 // Try again reloads to the menu
-if (!urlChoice && !lastDied) showStartMenu((choice) => {
-  // T-728: a new game opens on its start city, or the world map; a real network (T-731) has stations, so it does not open bare
-  enterGame(); // T-2477: a pan before the pick does not count
-  if (choice.game) viewStart(choice.game.start, choice.game.mode);
-  else if (!choice.newGame) client.fitNextGame(); // T-895: a saved game opens on its network
-  startGameWait(waitKey(choice), choice);
-  startDemandPool(!!choice.newGame && !choice.game?.real);
-  pauseNewGame(choice.newGame);
-  guideNewGame(!!choice.newGame);
-  client.start(choice);
-});
+if (!urlChoice && !lastDied) {
+  warmWorkerFiles(); // T-4725: the worker files download while the menu is up
+  showStartMenu((choice) => {
+    try {
+      // T-728: a new game opens on its start city, or the world map; a real network (T-731) has stations, so it does not open bare
+      enterGame(); // T-2477: a pan before the pick does not count
+      if (choice.game) viewStart(choice.game.start, choice.game.mode);
+      else if (!choice.newGame) client.fitNextGame(); // T-895: a saved game opens on its network
+      startGameWait(waitKey(choice), choice);
+      startDemandPool(!!choice.newGame && !choice.game?.real);
+      pauseNewGame(choice.newGame);
+      guideNewGame(!!choice.newGame);
+      client.start(choice);
+    } catch (err) {
+      startFailed(err);
+    }
+  });
+}
 
 // ---- ?debug=1: readout and probes ----
 if (DEBUG) {

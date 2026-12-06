@@ -19,6 +19,7 @@ import { byHand, handOrder } from "../../game/handOrder";
 import { LINE_PALETTE } from "../../game/palette";
 import { ColourPicker } from "../ColourPicker";
 import { GroupPill } from "../GroupPill";
+import { composing } from "../keys";
 import { LINE, ROUND_MAX, TALL_MAX, barOffset, pillHeight } from "../../game/relatedLayout";
 import { today, useToday } from "../../game/today";
 import { count } from "../../game/format";
@@ -210,7 +211,7 @@ export function GroupInspector({ group }: { group: number }) {
       {editing && (
         <div class="line-identity" data-group-edit>
           <label>{t("groupInspector.bullet")} <input aria-label={t("groupInspector.bulletLabel")} value={symbol ?? look.symbol} placeholder={groupLabel(name)}
-            onInput={(e) => setSymbol(e.currentTarget.value)} onBlur={commitSymbol} onKeyDown={(e) => { if (e.key === "Enter") commitSymbol(); }} />
+            onInput={(e) => setSymbol(e.currentTarget.value)} onBlur={commitSymbol} onKeyDown={(e) => { if (!composing(e) && e.key === "Enter") commitSymbol(); }} />
             {look.colour && <button class="btn icon mini" data-tip={t("groupInspector.backToColour")} aria-label={t("groupInspector.backToColour")} onClick={(e) => { e.preventDefault(); setLook({ colour: null }); }}><Icon.cycle /></button>}
           </label>
           <ColourPicker value={preview ?? groupBullet(byNum, group, (id) => today.value.get(id)?.riders ?? 0).colour} presets={LINE_PALETTE} onPreview={setPreview} onCommit={(hex) => { setPreview(hex); setLook({ colour: hex }); }} />

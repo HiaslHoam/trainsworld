@@ -137,12 +137,13 @@ Web first, so it can be shared as a link.
   else sees the model ahead of its state and an edit's answer comes with the first world holding it (the page splits a
   paid edit's charge by it). **Every message kind has its answer to a waiting follow-up** [T-4272, T-4281]: the page's
   money figures (income, points, region shares, a charge's split) and the clock pass it; demand's riders and transfers,
-  and every question but the previews' and the delete question's (a panel's figures, a quote: the page reads them
-  against the world it holds), wait, in order, until no follow-up waits (`keepUntilState`; a question from a game no
+  the page's new hour (`epoch`, whose trips follow that state), and every question but the previews' and the delete
+  question's (a panel's figures, a quote: the page reads them against the world it holds), wait, in order, until no
+  follow-up waits (`keepUntilState`; a question from a game no
   longer in hand is answered empty, riders are dropped); trips from a timer (the boarding account's last step, the
   next hour) go after its state (`whenNoneWaits`); a held follow-up keeps its own passes and the rest end it; anything
-  else runs it first, as above (the page's `epoch` each game hour while the clock runs, a state sent from outside, an edit
-  5 s after the follow-up's first, a question that is no pass under a hold). Each edit's answer names the blocks run
+  else runs it first, as above (a state sent from outside, an edit 5 s after the follow-up's first, a question that is
+  no pass under a hold). Each edit's answer names the blocks run
   whole since the edit before it and what ran each (`ms["forced:…"]`). **An edit goes ahead** [T-3803]: one of
   the main path that changes no service, coming before or between the pieces of a follow-up that
   builds the network (`goesAhead`, `standAside`). An edit in that follow-up still waiting for a world
@@ -204,22 +205,26 @@ Web first, so it can be shared as a link.
   everything was touched (a load), past the cap, or with the draw anchor moving.
   A station or delete clicked on the map (`edit`'s "click") whose edit was patched and cost nothing is answered right
   after its word; any other edit once `world` holds it, as before; a paid one after its state, whose world its money's
-  split is read off. **A station or a track delete is applied from what it touches** [T-4272]: the track model applies
-  and checks it where it lands (the edit, its geometry, crossings and platforms) and charges it no construction (it
-  builds nothing: a split's re-pricing is no purchase); where it can move no running line's trains (no running line
-  uses the track, nodes or stations it touched, nor a bus line or way back it reached, and it made no crossing:
-  `TrackWorld::moves_no_train`), and that set no line's trains, rates, rows or twin (a twin made or let go goes the
-  whole way: `sets_rates`), the trains needed are those needed already, so it goes on the undo history and is
-  answered at once, its services owed (`commit_local`). The follow-up's first piece works them out for every such
-  edit since (`settle_owed`), as one edit making all their changes, before the state reads them (`?patch=check` names a
-  state built while any are owed), and drops the drawn
-  lines they moved; any other commit, an undo or redo and a trial with services work them out first (a refused one
-  leaves what they touched for that piece), a save does, and autosave waits for them. Rows sent to answer an edit
-  before its state hold them. An undo puts back exactly
-  what the services moved for the first edit of such a run; a later one's undo settles as an edit does. A station on
-  a running line's track, or a delete of track a running line uses, goes the whole way before its answer: the trains
-  it makes headway lines need are paid at the click, and only the settle over every line sharing that track says how
-  many. The client's rows the worker's changes are posted against are never patched. **Clicks wait for the
+  split is read off. **A station or a track delete is applied from what it touches** [T-4272]: a station placed or removed,
+  or track deleted, is applied and checked where it lands (the edit, its geometry, crossings and platforms), charged no
+  construction (it builds nothing: a split's or a join's re-pricing is no purchase) and never refused for money; it goes
+  on the undo history and is answered at once, its services owed (`commit_local`). The follow-up's first piece works
+  them out before the state reads them as the whole path would have (`settle_owed`; `?patch=check` names a state built
+  while any are owed): the trains running then noted
+  where they are, the trains the services need bought whatever the cash, which may go below zero as a loan payment
+  can (Anita 11-25), with any the running lines lacked before the click (the click raises no fleet), booked by the
+  lines whose trains rose and told to the page for its notice (`trainsBought`); then the drawn lines they moved are
+  dropped and the boarding account's lines they moved stepped, whichever path worked them out (`StateAsk.board`). Any
+  other edit, an undo or redo, a trial with services and a reload for the water work them out first in the track model
+  (`TrackApi::pay_owed`), a save does, and autosave waits for them and for the cars so bought to be booked
+  (`owed_left`). One that can move a running line's trains (a running line uses the track, nodes or stations it touched, or a
+  bus line or way back it reached, or it made or removed a crossing: `moves_no_train`) is owed alone, what was owed
+  before it worked out first, so its services, trains and undo are the whole path's edit for edit; those that move
+  none are owed together, the first one's undo putting back exactly what their services moved and a later one's
+  settling as an edit does. One that sets a line's trains, rates, rows or twin goes the whole way at the click
+  (`sets_rates`), unrefused too. Rows sent to answer an edit before its state hold them, and the patch leaves out a
+  line whose owed services could say otherwise of it (broken or mended, a partly built line's run, its return run's
+  stops). The client's rows the worker's changes are posted against are never patched. **Clicks wait for the
   map** [T-4214]: a click on the map with a tool (a tap, the touch bar's confirm) made while an edit sent before it is not
   yet in the map the tools pick on waits, the tool's tag showing the spinner after 0.3 s, and is carried out at the same
   map spot once every such edit's patch is laid on or its network set (the same message order; game/pending.ts
@@ -326,11 +331,11 @@ Web first, so it can be shared as a link.
   demand as before. A line's drawn runs are sampled again only where the
   model says they lie anywhere new on the track (`take_moved_lines`: their entries, offsets or length
   moved, or an edge under either run was touched); a settle's new timing, or a rebuild onto the same track, keeps
-  them, ways back included. Where a line's run 0 moved only in a stretch (`take_moved_spans`: the entries from the first unlike one to the
+  them, ways back included. Where a run (its own way back too) moved only in a stretch (`take_moved_spans`: the entries from the first unlike one to the
   last before the alike end, the edges an edit touched counted unlike), only the samples and bends there are taken
   again (`run_polyline_range`, `run_bends_range`) and the rest kept, after the stretch moved along the track by the
-  run's length change (a few mm for a station on its track); a line's runs are sampled whole once those changes add up
-  past 5 cm (`DRIFT_MAX_M`), when the count of samples changes, or with no stretch known [T-4281]. Each state names what it holds that the last one posted did not (`ClockState.touched`: the rows
+  run's length change (a few mm for a station on its track); a run is sampled whole once those changes add up
+  past 5 cm (`DRIFT_MAX_M`), when the count of samples changes, or with no stretch known [T-4281, T-4149]. Each state names what it holds that the last one posted did not (`ClockState.touched`: the rows
   changed or gone, the lines whose run samples or bends differ from the last network's, compared only for
   the lines sampled again, and those whose phase tables differ from the last posted, T-4280), the one list a
   reader patches by (T-4149). The
@@ -467,17 +472,19 @@ Web first, so it can be shared as a link.
   at once. The target for anything new that the worker answers again and again, or runs on its own clock, is under
   about 0.2 s on the biggest saves (the 2,647-station save in notes/T-3801.md), or split so edits can come between
   its parts. The hour turning sends only what is new, the next hour's slice, its trips and its boarding hour a task
-  each, and never works out the boarding account there: an account out of date goes on in its steps (T-3804). Known to
-  miss it there: one `today` answer while the clock runs (every line's past day read again, up to 0.45 s on her Asia
-  save), one boarding step of three big lines (up to 0.3 s), and for a message that is neither an edit nor a question
-  the rest of an edit's full state (edits come between its pieces, T-3803; questions wait for it, T-4281).
+  each, and never works out the boarding account there: an account out of date goes on in its steps (T-3804). A
+  `today` answer while the clock runs costs what the clock passed since the last: each line's past day is kept and moved
+  along by the departures passed, and each line's fares by the hour, read whole only for a line whose accounts or
+  service changed, at its local midnight or while its opening is within a day (sim boarding/day.rs, T-4281). Known to
+  miss it there: one boarding step of three big lines (up to 0.3 s), and for a message that is neither an edit nor a
+  question the rest of an edit's full state (edits come between its pieces, T-3803; questions wait for it, T-4281).
 - **The demand pool** [T-149, T-173, `workers/demandClient.ts`][T-381]: 3 solving workers on 12 or more
   logical threads, 2 on 6 to 11, 1 on fewer; then a phone or tablet (by its user agent), or a device
   of 4 GB or less, gets 1 (T-2794 adds the same check's lean ways: pixel ratio at most 2, coarse outlines held only near the view; notes/T-2794.md; T-2802: the WASM memories grow 8 MB at a time, not 32, notes/T-2802.md; a phone or tablet by user agent, not a 4 GB desktop, also has no demand cache; no device opens market packs (trips between zones) while "Calculate intercity trips" is off, which is its default on a phone or tablet only, T-2833, T-2838, T-3630; a device reporting 4 GB or less gets a note at the bottom of the map, T-2839, `ui/DeviceNote.tsx`) (`workers/deviceMemory.ts` `smallDevice`, T-2122: a phone's tab holds far
   less than the phone, an iPhone's killed near 2 GB), and unreported memory (desktop Firefox, Safari)
   at most 2; a big game may then drop some by memory [T-1205, below]. Such a small device runs no
   focus pool ([demand-runtime.md](demand-runtime.md) "The focus pool"). The Settings "Use more cores" restores half the threads less one, 1 to 5
-  (one per period), at the next load; `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, and no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell). A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a load that ran more than one first opens again in a fresh page with half, T-3933, ui-panels.md "Loading"), and the failure offers "Play without intercity trips" (`dropMarket`, which unticks that setting, game/ui.ts; T-3630; notes/T-2867.md). Plus one auxiliary worker with no periods
+  (one per period), at the next load; `?demandWorkers=N` overrides both. A 32-bit browser gets 1 whatever the setting, no focus pool (`addressLimited`, T-2867: a resizable ArrayBuffer's 4 GB maximum refused; its user agent cannot tell), and a declared WebAssembly memory maximum on the demand module (`demandMaxMemory`, `wasmInit.ts` `withMaxMemory`, T-2868: 1,024 MB for the solving worker and 384 MB for aux, stepping down by 128 MB to 256 MB if the address reservation fails, then unpatched) so 32-bit SpiderMonkey reserves contiguous space once instead of moving the memory on each grow. A worker that cannot get memory halves the solving workers, `memoryShort`, and the rest solve again; with one left it is replaced as after a panic (a load that ran more than one first opens again in a fresh page with half, T-3933, ui-panels.md "Loading"), and the failure offers "Play without intercity trips" (`dropMarket`, which unticks that setting, game/ui.ts; T-3630; notes/T-2867.md). Plus one auxiliary worker with no periods
   that answers at once what needs no period's result (a city's cells, each bubble's commuters by
   mode). Worker i owns periods i, i + n, .... Every worker opens only the packs the game needs, each
   its own copy: the viewed zone first (only above zoom 7.5, docs/zones.md, T-871), and every zone with a built station inside its footprint or
@@ -506,10 +513,12 @@ Web first, so it can be shared as a link.
   notes/demand-measurements.md, notes/demand-kernel-history.md.
 - **Only final results replace final results** [T-232, T-324]: after an edit every figure keeps the
   last finished forecast until the new solve's last round lands; earlier rounds are shown only where
-  nothing final is (startup, a whole-game load), for a zone just opened (its own view alone, never a
-  line's figures: `fillNewZones`, T-2793), and for lines new or changed by the edit, which take the
-  free-flow estimate's riders as soon as it lands (from a rough solve, which is one zone's riders, only
-  lines with no figures at all). A cluster solved ahead
+  nothing final is (startup, a whole-game load), for a zone no shown solve covers (just opened, or reached
+  since and showing its bare copy's figures: its own view alone, never final and never a line's figures; after
+  an edit the free-flow preview, then its periods as solved: `fillNewZones`, T-2793, T-4614), and for lines
+  new or changed by the edit, which take the free-flow estimate's riders as soon as it lands (from a rough
+  solve, which is one zone's riders, only lines with no figures at all; a whole solve's preview replaces an
+  estimate shown, T-4614). A cluster solved ahead
   of the rest of its solve replaces its own figures with its final as soon as it is done [T-392].
   What the player sees:
   [ui-panels.md](ui-panels.md) "Loading".
@@ -550,7 +559,10 @@ Web first, so it can be shared as a link.
   A download the game waits on gives up after 45 s with no headers or no byte of its body (the
   account's calls 120 s, an upload counting toward the wait; `workers/patientFetch.ts`, T-3313), so a
   connection that died without an error fails like any other instead of holding every solve or sync
-  behind it. A pack download that fails is tried again after 0.5, 1.5 and 4 s, and a city pack's header is
+  behind it. The worker scripts and WASM files are downloaded the same way by the page (`workers/workerWarm.ts`, T-4725),
+  starting as the start menu comes up, and each worker is made only once they are in the browser's cache; a file that
+  fails three tries fails the load with "The game's files did not finish downloading". An error thrown while the
+  pick starts the game ends the load at once with its message. A pack download that fails is tried again after 0.5, 1.5 and 4 s, and a city pack's header is
   read again after its .bin and both fetched again if it changed (a pack rewritten mid-load). A
   zone whose pack still cannot be downloaded is left out (not needed, waited for or held for),
   its failure shows on the status tag while it is in view, and it is tried again after 10, 30 and

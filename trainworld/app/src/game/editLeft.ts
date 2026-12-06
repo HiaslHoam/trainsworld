@@ -24,6 +24,9 @@ export interface EditLeftIn {
   tailMs: number;
   /** ms from the local stage's last unit to the whole solve's first, as last measured */
   gapMs: number;
+  /** T-4211: the ms a population of a crowding round after the first takes over the first's, for the units of those rounds
+   * still to run (1 when not given: no load has told) */
+  lateRate?: number;
 }
 
 /** the time left, ms, at `now`, or null when it can't be told yet: to the solve's final, or (`view`) to the
@@ -35,9 +38,9 @@ export function editLeft(parts: readonly WorkPart[], now: number, prior: EditLef
 /** T-4264 (Anita, 11-25: a bar past about half only on a time left we can bound): `editLeft`'s time left, and whether
  * this solve's own units bound it. They do when every unit still to run is timed at this solve's pace (a unit of its
  * stage has ended here) and none in hand has run past its time at that pace; not before (the passes' prior, a time of
- * minutes that turned into 8: T-4209), nor past an overrun (its time is then a floor, a fifth of its time so far), nor
- * once only the stretch after the last unit is left. */
-export function editLeftOf(parts: readonly WorkPart[], now: number, { pace, tailMs, gapMs }: EditLeftIn, part: "all" | "view" = "all"): { ms: number; bounded: boolean } | null {
+ * minutes that turned into 8: T-4209), nor past an overrun (its time is then a floor, a fifth of its time so far; T-4359:
+ * the wait for the next unit too, once longer than what is left), nor once only the stretch after the last unit is left. */
+export function editLeftOf(parts: readonly WorkPart[], now: number, { pace, tailMs, gapMs, lateRate }: EditLeftIn, part: "all" | "view" = "all"): { ms: number; bounded: boolean } | null {
   const sum = (v: [number, number]) => v[0] + v[1];
   if (part === "view" && !parts.some((p) => sum(p.viewLeft) > 0 || sum(p.viewBlind) > 0 || p.curView)) {
     // (the view's units all ended: its figures are on their way)
@@ -58,12 +61,23 @@ export function editLeftOf(parts: readonly WorkPart[], now: number, { pace, tail
     const kq = (q: number) => blend(p.ranQ[q] ?? 0, p.expQ[q] ?? 0, p.nQ?.[q] ?? 1, k[1]);
     const left = view ? p.viewLeft : p.left, blind = view ? p.viewBlind : p.blind;
     const inHand = p.busy && (!view || p.curView);
+    // (T-4211: with a prior lateRate, blend the measured late rate with the prior by size done vs still to run, so
+    // an expensive first late unit does not spike the rest and a slight error in lateRate does not pile into the last round)
+    const lateOf = (s: 0 | 1) => {
+      const r = p.sizeMs?.[s] ?? 0;
+      if (!r) return 0;
+      const seen = p.sizeMsLate?.[s] || 0, prior = r * (lateRate ?? 1);
+      if (!seen) return prior;
+      if (!lateRate) return seen;
+      const done = p.sizedLate?.[s] ?? 0, leftLate = (view ? p.viewBlindLate : p.blindLate)?.[s] ?? 0;
+      return done + leftLate > 0 ? (seen * done + prior * leftLate) / (done + leftLate) : seen;
+    };
     // the unit in hand: what is left of it at this pace, and once over, a fifth of its time so far again
     let hand = 0;
     if (inHand) {
       const el = Math.max(0, now - p.at);
       // (a unit with no expected time: its size at this solve's ms a population, none before a unit has ended)
-      const rate = (p.curLate ? p.sizeMsLate?.[p.stage] || 0 : 0) || (p.sizeMs?.[p.stage] ?? 0);
+      const rate = p.curLate ? lateOf(p.stage) : (p.sizeMs?.[p.stage] ?? 0);
       if (p.cur === null && !rate) return null;
       const exp = p.cur === null ? p.curSize * rate : (p.stage === 1 && p.curQ >= 0 ? kq(p.curQ) : k[p.stage]) * p.cur;
       hand = exp > 0 ? Math.max(exp - el, 0.2 * el) : 0;
@@ -98,13 +112,22 @@ export function editLeftOf(parts: readonly WorkPart[], now: number, { pace, tail
       if (b > 0) {
         const rate = p.sizeMs?.[s] ?? 0;
         if (!rate) return null;
-        blindMs += (b - bLate) * rate + bLate * (p.sizeMsLate?.[s] || rate);
+        blindMs += (b - bLate) * rate + bLate * lateOf(s);
         any = true;
       }
     }
     // the whole solve waits a moment after the local results show, for the next edit
     const gap = !view && p.left[1] + p.blind[1] > 0 && (p.left[0] + p.blind[0] > 0 || (p.busy && p.stage === 0)) ? gapMs : 0;
-    worst = Math.max(worst, hand + rest + blindMs + gap);
+    // T-4359: no unit in hand while units are still to run: the worker is between them (a cluster's set-up, the market's),
+    // time no unit counts. Once that wait is longer than what is left (and the page's gap after a local stage), the next
+    // unit is late: a fifth of the wait so far again and no bound, as for a unit in hand past its time (else the count
+    // reaches 0 with units still to run, and the bar fills)
+    let late = 0;
+    if (!p.busy && rest + blindMs > 0) {
+      const idle = Math.max(0, now - p.at);
+      if (idle > rest + blindMs + (!view && p.stage === 0 ? gapMs : 0)) { bounded = false; late = 0.2 * idle; }
+    }
+    worst = Math.max(worst, hand + rest + blindMs + gap + late);
   }
   return { ms: worst + tailMs, bounded: bounded && any };
 }

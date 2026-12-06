@@ -362,6 +362,12 @@ export function zoneViews(d: DayDemand | undefined): Map<CityId, DemandView> {
 }
 /** Distinct, synthetic intercity trips: never included in local commute denominators. */
 export const intercityDemand = computed<IntercityDemand | null>(() => demandByDay.value[shownDay.value]?.intercity ?? null);
+/** T-4502: a wanted market pack is downloading, opening or open, and a solve will take it (workers/demandClient.ts) */
+export const marketComing = signal(false);
+/** T-4502: the figures shown have no market (solved before any market pack was open, or the book not in yet) and one
+ * is coming: every place's trips to other places are unknown until it lands, not none. Any market's rows hold every
+ * place's longer trips, so a zone whose own pack is still opening is not waited for (docs/demand-market.md). */
+export const marketDue = computed(() => marketComing.value && !marketIn(demandByDay.value[shownDay.value]));
 /** A solve is running for a newer network than the one `demandView` shows (or, T-328, the shown
  * figures are the cache's and the same network is being solved again). */
 export const demandUpdating = signal(false);
@@ -380,7 +386,7 @@ export const demandStep = signal({ done: 0, of: 4 });
  * other solves) */
 export type WorkPart = { stage: 0 | 1; busy: boolean; done: [number, number]; of: [number, number]; unitMs: [number, number]; at: number;
   /** T-3599 (demandProtocol.ts `work`) */
-  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; blindLate?: [number, number]; viewBlindLate?: [number, number]; curLate?: boolean; sizeMsLate?: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number };
+  left: [number, number]; blind: [number, number]; cur: number | null; curSize: number; sizeMs: [number, number]; blindLate?: [number, number]; viewBlindLate?: [number, number]; curLate?: boolean; sizeMsLate?: [number, number]; sizedLate?: [number, number]; ran: [number, number]; ranExp: [number, number]; ranN: [number, number]; viewLeft: [number, number]; viewBlind: [number, number]; curView: boolean; leftQ: number[]; ranQ: number[]; expQ: number[]; nQ: number[]; curQ: number };
 export const demandWork = signal<WorkPart[] | null>(null);
 /** T-3599: a newer network waits for the running edit's solve to end (T-1734), and that solve was sent at
  * `sentAt` (performance.now()); null otherwise */

@@ -3,7 +3,7 @@
 // Its hover says more. T-2693: a thin bar in every case (see `share` below); no ring since T-2728.
 
 import { computed, effect, signal } from "@preact/signals";
-import { demandBehindFrom, demandHeld, demandScope, demandStep, demandSolving, demandWork, editHeld, solveRestarted, workShare, demandUpdating, demandView, focusZones, intercityDemand, refiningZone, viewRecomputing } from "../game/demand";
+import { demandBehindFrom, demandHeld, demandScope, demandStep, demandSolving, demandWork, editHeld, solveRestarted, workShare, demandUpdating, demandView, focusZones, intercityDemand, marketDue, refiningZone, viewRecomputing } from "../game/demand";
 import { linesPending } from "../game/lineFigures";
 import { count } from "../game/format";
 import { clock, DEMAND_CAP } from "../game/clock";
@@ -50,7 +50,7 @@ const clickWait = computed<CityId | null>(() => {
     const v = tripView.value;
     return v?.trip || v?.market || v?.failed ? null : activeCity.value;
   }
-  if (sel?.kind === "city" && !demandIdle.value && !tripsOff.value && (zoneLoads.value.has(sel.city) || !intercityDemand.value)) return sel.city;
+  if (sel?.kind === "city" && !demandIdle.value && !tripsOff.value && (zoneLoads.value.has(sel.city) || !intercityDemand.value || marketDue.value)) return sel.city;
   return null;
 });
 
@@ -97,9 +97,9 @@ function leftNow(part: "all" | "view" = "all"): { ms: number; bounded: boolean }
   const now = performance.now();
   const w = demandWork.value;
   const units = w ? editLeftOf(w, now, editPrior, part) : null;
-  // (a load's solve, or one after memory was freed, has the load's estimate)
-  let est = w ? units?.ms ?? null : part === "all" && solveLeft.value ? Math.max(0, solveLeft.value.leftMs - (now - solveLeft.value.at)) : null;
-  let bounded = w ? !!units?.bounded : part === "all" && !!solveLeft.value?.bounded;
+  // (a load's solve, or one after memory was freed, has the load's estimate until the workers' units can tell)
+  let est = units ? units.ms : part === "all" && solveLeft.value ? Math.max(0, solveLeft.value.leftMs - (now - solveLeft.value.at)) : null;
+  let bounded = units ? units.bounded : part === "all" && !!solveLeft.value?.bounded;
   // a newer edit waits for this solve to end, then is solved as long again, roughly
   const held = editHeld.value;
   if (w && est !== null && held) { est += now - held.sentAt + est; bounded = false; }
@@ -139,6 +139,19 @@ effect(() => {
 effect(() => {
   if (!solveRestarted.value) return;
   solvingSince = performance.now();
+  tagPlace = { best: 0 };
+  solvePlace = { best: 0 };
+  editShown.all = editShown.view = null;
+});
+// T-4359: a final that covers every edit made ends the wait the bar measured (an edit held behind a final keeps it going).
+// A solve still running then (the same network solved again: a pack that opened meanwhile, a zone at another level) is a
+// wait of its own, from 0: carried on, its minutes sat at the top of a bar that never goes back.
+let behind = false;
+effect(() => {
+  const was = behind;
+  behind = demandBehindFrom.value !== null;
+  if (!was || behind) return;
+  solvingSince = demandUpdating.peek() ? performance.now() : null;
   tagPlace = { best: 0 };
   solvePlace = { best: 0 };
   editShown.all = editShown.view = null;
@@ -314,7 +327,7 @@ export function StatusTag() {
   const onMap = !onTerrain && busy === mapWait;
   const base = onMap ? "" : onTerrain ? (terrainFailed ? t("statusTag.terrainFailTip") : "")
     : (loadFailure.value ? loadFailText(loadFailure.value) : undefined) ?? (zoneFailure ? zoneFailure : load && !loadingCardShown() ? t("statusTag.loadingTip", { cities: cityNames(load.cities), pct: Math.floor(load.fraction * 100), step: load.step })
-    : wholeSolveUnseen.value ? (demandWork.value && shownLeft() !== null ? afterChangeLeft() : "")
+    : wholeSolveUnseen.value ? (shownLeft() !== null ? afterChangeLeft() : "")
     // T-4264: a wait behind a running solve has that solve's time left
     : !demandView.value ? (demandUpdating.value && shownLeft() !== null ? afterChangeLeft() : busy)
     : bubblesWaiting.value ? (demandUpdating.value && shownLeft() !== null ? afterChangeLeft() : "")
@@ -324,8 +337,8 @@ export function StatusTag() {
     : behindDays.value >= 1 && busy === t("statusTag.behind", { count: behindDays.value }) && demandUpdating.value ? afterChangeLeft()
     // T-3599: the zone in view's trips recomputed after an edit
     : viewRecomputing.value && busy === recomputing() && demandUpdating.value && demandBehindFrom.value !== null ? afterChangeLeft("view")
-    // T-3876: a load's whole solve, timed by its workers' units as an edit's is
-    : viewRecomputing.value && busy === recomputing() && demandUpdating.value && demandWork.value && shownLeft() !== null ? afterChangeLeft()
+    // T-3876: a load's whole solve, timed by its workers' units as an edit's is; T-3882: before they can, by the load's own estimate
+    : viewRecomputing.value && busy === recomputing() && demandUpdating.value && shownLeft() !== null ? afterChangeLeft()
     : "");
   const tip = [base, !onTerrain && clock.capped.value ? t("statusTag.capped", { cap: DEMAND_CAP }) : ""].filter(Boolean).join("\n") || undefined;
   const failed = onTerrain ? terrainFailed : !!loadFailure.value || !!zoneFailure;

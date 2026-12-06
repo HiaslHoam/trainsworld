@@ -21,7 +21,7 @@ use super::profile;
 use super::roads::{self, RoadTile, Roads};
 use super::save;
 use super::streets::StreetGrid;
-use super::world::{auto_trains, ChargeError, EditResult, Op, TrackWorld};
+use super::world::{auto_trains, ChargeError, EditResult, Local, Op, TrackWorld};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -115,6 +115,15 @@ pub struct TrackApi {
     answer_first: bool,
     /// T-4272: the lines that owed services, once worked out, moved for demand, since `take_settled_demand`
     settled_demand: Vec<u32>,
+    /// T-4272: what owed services worked out touched (`pay_owed`), until an edit's result or `settle_owed` takes it
+    owed_pending: Option<super::world::Dirty>,
+    /// T-4272: the trains bought for owed services since `take_trains_bought`: line and US$M each (`u32::MAX`: no line's
+    /// own trains rose, a weekend's need)
+    trains_bought: Vec<(u32, f64)>,
+    /// T-4272: the fleets `trains_bought` bought cars of, bit k for fleet k, since `take_bought_vehicle`
+    bought_fleets: u8,
+    /// T-4272: owed services that could move running lines' trains were worked out since `take_settled_running`
+    settled_running: bool,
     /// T-3137: the points the next route's ends join double track nearest (`set_route_join`), and
     /// while one is laid out (`route_op`) the ones it uses; NaN for the nearer track.
     route_join: Option<[f64; 4]>,
@@ -498,6 +507,10 @@ impl TrackApi {
             old_names: false,
             answer_first: true,
             settled_demand: vec![],
+            owed_pending: None,
+            trains_bought: vec![],
+            bought_fleets: 0,
+            settled_running: false,
         }
     }
 
@@ -680,7 +693,7 @@ impl TrackApi {
         self.rasters.clear();
         let set = self.mask_set();
         self.w.net.set_water_mask(Box::new(set));
-        self.w.reload();
+        self.reload_paid();
     }
 
     /// Append a pack raster transformed into the fixed network frame by an offset and scale
@@ -693,7 +706,7 @@ impl TrackApi {
         };
         let previous = std::mem::replace(&mut self.w.net.water_mask, Box::new(NoWater));
         self.w.net.set_water_mask(Box::new(UnionMask(previous, Box::new(m))));
-        self.w.reload();
+        self.reload_paid();
     }
 
     /// Add a pack's water raster (T-125). `pack_lon`, `pack_lat` are the origin of the pack's own
@@ -779,6 +792,8 @@ impl TrackApi {
     pub fn add_pack_streets(&mut self, zone_m: f64, x0: f64, y0: f64, w: u32, h: u32, pop: &[f32], jobs: &[f32], zone: &[u32], gx: &[u16], gy: &[u16], size: &[u8], cells9: &[u32], pack_lon: f64, pack_lat: f64) -> i32 {
         let Some(g) = StreetGrid::from_zones(zone_m, x0, y0, w, h, pop, jobs, zone, gx, gy, size, cells9, pack_lon, pack_lat) else { return -1 };
         let area = (!self.w.net.streets.is_empty()).then(|| g.lonlat_box());
+        // T-4272: the bus lines are settled again, so what answered edits owe is worked out and paid first, as for a reload
+        self.pay_owed();
         self.w.net.streets.grids.push(Arc::new(g));
         self.w.rework_buses(area) as i32
     }
@@ -1090,21 +1105,25 @@ fn design_corners(net: &Network, d: &mut EdgeData, moved: &[(u32, f64, f64)], ma
 }
 
 /// Per vertex of a fitted alignment: x, y (the middle of its curve, or the vertex where it has
-/// none), radius used (0 = no curve), speed limit km/h.
-fn vertex_rows(f: &geom::Fit, verts: &[Pi], out: &mut Vec<f64>, cap: f64) {
+/// none), radius used (0 = no curve), speed limit km/h (`vertex_kmh`; `old` as `geom::limits`).
+fn vertex_rows(f: &geom::Fit, verts: &[Pi], out: &mut Vec<f64>, cap: f64, old: bool) {
+    let ramps: Vec<(f64, f64, f64)> = geom::ramp_limits(&f.vert, old).collect();
     for (i, v) in verts.iter().enumerate() {
         let rad = f.radius.get(i).copied().unwrap_or(0.0);
         let (x, y) = if rad > 0.0 && !f.pieces.is_empty() { let (x, y, _) = geom::pos_at(&f.pieces, f.vert_s[i]); (x, y) } else { (v.x, v.y) };
-        out.extend([x, y, rad, vertex_kmh(f, i, cap)]);
+        out.extend([x, y, rad, vertex_kmh(f, i, cap, &ramps)]);
     }
 }
 
-/// The speed limit of vertex `i`'s curve in fit `f`, km/h, up to `cap` (m/s): the cap where it has none
-/// or (T-3883) one too slight to limit speed (`MIN_TURN`), as trains run it.
-fn vertex_kmh(f: &geom::Fit, i: usize, cap: f64) -> f64 {
+/// The speed limit at the middle of vertex `i`'s curve in fit `f`, km/h, as trains run it: the
+/// lowest of its curve, `cap` (m/s) and (T-4349) a ramp there (`ramps`: `geom::ramp_limits`). A
+/// vertex with no curve, or (T-3883) one too slight to limit speed (`MIN_TURN`), has the cap.
+fn vertex_kmh(f: &geom::Fit, i: usize, cap: f64, ramps: &[(f64, f64, f64)]) -> f64 {
     let rad = f.radius.get(i).copied().unwrap_or(0.0);
     let slight = f.pieces.iter().zip(&f.piece_at_vertex).any(|(p, &at)| at as usize == i && p.k != 0.0 && p.turn() < MIN_TURN);
-    if rad > 0.0 && !slight { (A_LAT * rad).sqrt().min(cap) * 3.6 } else { cap * 3.6 }
+    let v = if rad > 0.0 && !slight { (A_LAT * rad).sqrt().min(cap) } else { cap };
+    let s = f.vert_s.get(i).copied().unwrap_or(f64::NAN);
+    ramps.iter().filter(|r| r.0 <= s && s <= r.1).fold(v, |v, r| v.min(r.2)) * 3.6
 }
 
 /// Hops already searched while trying stops (T-237): `(from, to, side arrived on at from, want
@@ -2290,7 +2309,7 @@ pub fn ghost_tangent(x: f64, y: f64, dir: f64, tx: f64, ty: f64, level: i8, scal
     let mut out = vec![end, c[0], c[1], c[2], speeds.len() as f64];
     out.extend(speeds.iter().map(|&v| v as f64));
     out.extend([1.0, f64::NAN, f.len, verts.len() as f64, f64::NAN]);
-    vertex_rows(&f, &verts, &mut out, kind.v_cap());
+    vertex_rows(&f, &verts, &mut out, kind.v_cap(), geom::ramps().old);
     render_samples(&f.pieces, &f.vert, &mut out);
     out
 }
@@ -2439,6 +2458,12 @@ impl TrackApi {
         }
         let set = self.mask_set();
         self.w.net.set_water_mask(Box::new(set));
+        self.reload_paid();
+    }
+
+    /// T-4272: `TrackWorld::reload` mid-game (the water arriving), which drops what is owed: worked out and paid first.
+    fn reload_paid(&mut self) {
+        self.pay_owed();
         self.w.reload();
     }
 
@@ -2463,7 +2488,7 @@ impl TrackApi {
         let m = RunMask::pack(cell, x0, y0, w, h, row.to_vec(), xs.to_vec());
         self.rasters.clear();
         self.w.net.set_water_mask(Box::new(m));
-        self.w.reload();
+        self.reload_paid();
     }
     pub fn new_node_id(&mut self) -> u32 {
         self.w.net.alloc_node()

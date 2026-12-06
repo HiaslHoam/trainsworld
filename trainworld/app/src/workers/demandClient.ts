@@ -27,6 +27,7 @@
 //   has landed, then swaps it in whole (free flow first, again after each crowding round).
 
 import { t } from "../i18n";
+import { buildChanged } from "../game/staleBuild";
 import { ownModesFrom } from "../game/corridorFigures";
 import { batch, effect } from "@preact/signals";
 import { activeCity, CITIES, cityById, getWorldFrame, HOME_CITY, isCity, LEGACY_FRAME, MARKET_FRAME, viewedZone, worldFrameEpoch, worldToCity, cityToMarket, type CityId } from "../game/cities";
@@ -78,14 +79,15 @@ import {
   editsSettling,
   lineLoadsFor,
   demandHeld,
+  marketComing,
 } from "../game/demand";
 import { FOCUS_WORKERS, FocusPool } from "./demandFocus";
 import { ASIDE_MAX_ZONES, SNAP_MAX_BYTES, ShownStore, type AsideAnswer, type AsideShown, type Snapshot } from "./demandShown";
 import { tracing } from "../game/freezeTrace";
 import { demandNote, startDemandTrace } from "./demandTrace";
-import { addressLimited, deviceGB, heapStep, memBudget, mobileDevice, phoneLoad, smallDevice } from "./deviceMemory";
+import { addressLimited, demandMaxMemory, deviceGB, heapStep, memBudget, mobileDevice, phoneLoad, smallDevice } from "./deviceMemory";
 import { outsideWasmBytes } from "./liveMemory";
-import { isMemoryFailure } from "../game/loadText";
+import { isMemoryFailure, refusedWhy } from "../game/loadText";
 import { makeFrame } from "../game/frame";
 import { editLeftOf, editPrior, noteEditSolve } from "../game/editLeft";
 import { choosing, demandIdle, endCardFull, noteLoad, noteLoadWorkers, gameLoadArmed, gameLoadSeq, viewFiguresIn, gameWait, loadComplete, loadFailed, loadProgress, lastStep, markAlive, markStep, memoryResolve, onLoadStop, onLoadStuck, setDownloadProbe, setUnitQuietProbe, solveLeft, startup, takeGameLoadHold, zoneFailures, zoneLoads, zoneSteps, type ZoneStep } from "../game/loading";
@@ -100,7 +102,7 @@ import { citiesReached, footprintOf, loadFootprints, REACH_M, zonesNearStations,
 import { nearbyZones, zoneAt, zonesLoadForView } from "../game/zones";
 import { packToLngLat } from "../game/coords";
 import { addOpened, reportDemandFine } from "../game/openedZones";
-import { memoryNeed } from "../game/memoryCheck";
+import { memoryNeed, memoryRefusal } from "../game/memoryCheck";
 import { builtKeep, firstFine, LEFT_ALONE_MS, LOD_COARSE, LOD_FINE, lodBudgetGB, lodMode, planFine, VIEW_SETTLE_MS, EDIT_KEEP_MS, zoneGB, zonesGB } from "./demandLod";
 import { stopsById, world } from "../game/world";
 import { stopFareScales } from "../game/money";
@@ -220,6 +222,29 @@ export function marketsOfWorkers(n: number): number[][] {
   }
   return cities.map((_, i) => PERIODS.map((_, q) => q).filter((q) => best[q] === i));
 }
+/** T-3932: of `n` solving workers, the busiest one's share of a solve's work by `PERIOD_COST`: its periods' cities, and
+ * in a solve with the barrier (`barrier`) the markets `marketsOfWorkers` deals it, else its own periods' */
+function busiestShare(n: number, barrier: boolean): number {
+  if (n <= 1) return 1;
+  const markets = barrier ? marketsOfWorkers(n) : null, all = PERIOD_COST.reduce((a, b) => a + b, 0);
+  const load = (i: number) => {
+    const own = periodsOfWorker(i, n);
+    const cost = (qs: number[], share: number) => qs.reduce((a, q) => a + PERIOD_COST[q] * share, 0);
+    return cost(own, 1 - MARKET_SHARE) + cost(markets?.[i] ?? own, MARKET_SHARE);
+  };
+  return Math.max(...Array.from({ length: n }, (_, i) => load(i))) / all;
+}
+/** T-4211: the share of a solve that no extra worker shortens (one edit's whole solve, North America, 296 s on 1 worker
+ * and 188 on 2, T-3868; notes/T-3932.md) */
+const EDIT_SERIAL = 0.17;
+const solveRates = new Map<number, number>();
+/** a load's solve stage on `workers` solving workers as a share of its time on one (EDIT_SERIAL: the data stage is
+ * timed apart; T-4211) */
+const solveRate = (workers: number) => {
+  let v = solveRates.get(workers);
+  if (v === undefined) solveRates.set(workers, v = EDIT_SERIAL + (1 - EDIT_SERIAL) * busiestShare(workers, true));
+  return v;
+};
 
 /**
  * Workers in the pool (T-361, T-381). By threads: 12 or more get 3, 6 to 11 get 2, fewer 1; then
@@ -508,10 +533,10 @@ interface Solve {
   /** T-232: its estimates before the final round are shown (startup, a game load, a city with no
    * figures yet); otherwise the last final result stays shown until this one's final round */
   showEstimates: boolean;
-  /** T-2793: a final result is shown and this solve covers zones with no figures: its rounds give those zones their
-   * figures alone (`fillNewZones`), and the lines stay as shown */
+  /** T-2793: a final result is shown and this solve covers zones with no figures: it goes with the barrier, and its
+   * rounds give those zones their figures alone (`fillNewZones`), the lines staying as shown */
   newZones?: boolean;
-  /** T-2793: the zones `fillNewZones` has given this solve's figures */
+  /** T-2793, T-4614: the zones `fillNewZones` has given this solve's figures */
   filled?: Set<CityId>;
   /** T-1533: a rough solve of the zone in view alone, sent while a whole solve waits for packs; never final */
   rough?: boolean;
@@ -627,7 +652,14 @@ function unitsBound(s: Solve, n: number, now: number, part: "all" | "view" = "al
   const w = s.work;
   if (!w || n < 1) return null;
   for (let k = 0; k < n; k++) if (!w[k]) return null;
-  return editLeftOf(w.slice(0, n), now, editPrior, part);
+  return editLeftOf(w.slice(0, n), now, { ...editPrior, lateRate: loadPace().lateRate || undefined }, part);
+}
+/** T-4211: this solve's later rounds' units' ms a population over the first round's, as the workers timed them (the mean of
+ * the workers that ran both), or null before a unit of a later round has ended */
+function lateRateOf(s: Solve, n: number): number | null {
+  const r: number[] = [];
+  for (let k = 0; k < n; k++) { const w = s.work?.[k]; const late = w?.sizeMsLate?.[1] ?? 0; if (w && w.sizeMs[1] > 0 && late > 0) r.push(late / w.sizeMs[1]); }
+  return r.length ? r.reduce((a, b) => a + b, 0) / r.length : null;
 }
 /** T-1195: and each city pack 450 ms besides its size (China's 169 packs took three times what their
  * MB alone gave, New York's 5 and the world save's 21 matched it) */
@@ -687,6 +719,8 @@ const SOLVE_MS = { base: 1000, perStop: 3.5 };
  * and Japan (45, 10,320, 880 s), notes/T-1479.md: Japan's tenfold time for four times New York's stops
  * takes the square of the stops. */
 const SOLVE_FIT = { base: 34_000, perZone: 148, perStop2: 0.00788 };
+/** the solving workers those loads ran on (Auto on her desktop; the bench's New York and Tokyo, on 3, still land within 0.8-1.0 of it) */
+const SOLVE_FIT_WORKERS = 3;
 const solveModelMs = (stops: number, zones: number) => SOLVE_FIT.base + SOLVE_FIT.perZone * zones + SOLVE_FIT.perStop2 * stops * stops;
 /** a pack whose size is not known yet (its download has not started): about a mid-sized city */
 const GUESS_BYTES = 6e6;
@@ -1055,7 +1089,7 @@ class DemandClient {
   private focusCity = activeCity.peek();
   private focusFrame = worldFrameEpoch.peek();
   private cellsP: Promise<CityCells | null> | null = null;
-  private modesP: { version: number; round: number; day: DemandDay; src?: number; p: Promise<CellModes | null> } | null = null;
+  private modesP: { version: number; round: number; day: DemandDay; src?: number; bare: boolean; p: Promise<CellModes | null> } | null = null;
   /** T-260 `day_factors()` from the first worker: load factor per kind of day, purpose and
    * period, then each day's trip rate per purpose (sim/src/demand/days.rs) */
   private dayTable: number[] = [];
@@ -1063,7 +1097,7 @@ class DemandClient {
   private purposeP = new Map<string, Promise<CellModes | null>>();
   /** T-327: view answers asked of the running solve by round, `question|version|round` */
   private aheadP = new Map<string, { version: number; round: number; p: Promise<unknown> }>();
-  readonly start: { packMs?: number; postMs?: number; workers: { wasmMs: number; openMs: number; warmMs: number; memBytes: number }[]; loads: LoadLog[] } = { workers: [], loads: [] };
+  readonly start: { packMs?: number; postMs?: number; workers: { wasmMs: number; openMs: number; warmMs: number; memBytes: number; maxMemBytes?: number }[]; loads: LoadLog[] } = { workers: [], loads: [] };
   status = "loading";
   /** the pool has stopped (`fail`) */
   private get failed() { return this.status.startsWith("failed"); }
@@ -1164,7 +1198,8 @@ class DemandClient {
     effect(() => { nearbyZones.value; this.ensure(); });
     // T-801: a selected zone's market opens for its partner bubbles
     // T-2453: and the zone the city view shows goes first after the zone in view
-    effect(() => { selection.value; this.selectedFirst(); this.ensure(); this.lodSoon(); queueMicrotask(() => this.lengthsAhead()); });
+    // T-4501: and during a load the focus pool takes it once the zone in view has its first figures from it
+    effect(() => { selection.value; this.selectedFirst(); this.ensure(); this.lodSoon(); this.focusSoon(); queueMicrotask(() => this.lengthsAhead()); });
     // T-1223: the zone in view goes fine once it has been in view VIEW_SETTLE_MS
     effect(() => {
       const id = viewedZone.value && zonesLoadForView.value ? activeCity.value : null;
@@ -1233,7 +1268,7 @@ class DemandClient {
     };
     w.onmessageerror = () => { const j = at(); if (j >= 0) this.fail(`worker ${j}: a message could not be read`); }; // i18n-ignore
     // T-325: the aux worker is told every solving worker's periods, for the zones it holds bare
-    const msg: ToDemand = { kind: "init", packs: [], periods: this.periodsOf[i], ...(i < n ? this.marketsMsg(i) : {}), aux: i === n, warmEveryday, ...(i === n ? { groups: this.auxGroups() } : {}), ...(this.auxShared && i === 0 ? { bareToo: true, groups: this.auxGroups() } : {}), heapStep: heapStep(), ...SUM_FLAGS };
+    const msg: ToDemand = { kind: "init", packs: [], periods: this.periodsOf[i], ...(i < n ? this.marketsMsg(i) : {}), aux: i === n, warmEveryday, ...(i === n ? { groups: this.auxGroups() } : {}), ...(this.auxShared && i === 0 ? { bareToo: true, groups: this.auxGroups() } : {}), heapStep: heapStep(), maxMemory: demandMaxMemory(i === n), ...SUM_FLAGS };
     w.postMessage(msg);
     // T-3781, dev server only: `?debugStall=i` has worker i's first solve wait forever (a replacement does not)
     if (import.meta.env.DEV && Number(new URLSearchParams(location.search).get("debugStall") ?? -1) === i && !this.stallSent) {
@@ -1273,7 +1308,7 @@ class DemandClient {
     // T-1223: a game loading: its fine set is made afresh, from the save's list if it has one
     this.lodReset(fine, built);
     queueMicrotask(() => this.releaseView()); // after the camera's move to the save's view, which follows this call
-    if (this.failed || xy.length < 2) return;
+    if (this.failed || xy.length < 2) { this.ahead = null; return; }
     this.endFocus(); // (a game picked while another loaded)
     this.endAside();
     this.dropSide();
@@ -1287,6 +1322,9 @@ class DemandClient {
       if (a?.svc !== svc || this.failed) return;
       const reached = this.reachedSet(svc);
       if (!reached?.size) return;
+      // T-4744: the start menu judged the zones the stations are in; these are the zones the workers will hold
+      const refused = memoryRefusal([...reached]);
+      if (refused) return this.fail(refusedWhy(refused.text));
       if (this.lod === "auto" && !this.lodZones) this.initFine([...this.withoutBroken(new Set(reached))]);
       // T-3373: a big save's pool is cut before its packs open, by their estimate
       const need = memoryNeed([...reached]);
@@ -1315,6 +1353,12 @@ class DemandClient {
   }
   /** `arrived`: the loaded game's network is in */
   private ahead: { svc: Service; markets: Set<CityId>; arrived?: boolean } | null = null;
+  /** T-5327: the loading save's built stations ahead of its network, and the zones they reach once worked out (null while
+   * not); null with no stations ahead or once the network is in */
+  private aheadSize(): { stations: number; zones: number | null } | null {
+    const a = this.ahead;
+    return a && !a.arrived ? { stations: a.svc.stations.length, zones: this.reach.get(a.svc)?.size ?? null } : null;
+  }
 
   /** T-889: the loaded game's network has arrived with its reach (`reached`): markets opened ahead
    * that it does not want close, before a solve of it would count them. */
@@ -1334,7 +1378,11 @@ class DemandClient {
    * game's clock hold, so they never hold the clock; they show no loading bar and a solve never
    * waits for them. T-325: they open bare unless a station reaches them. */
   private nearbyOpen(): boolean {
-    return startup.peek() === "ready" && !this.hold;
+    return startup.peek() === "ready" && !this.inGameLoad();
+  }
+  /** A whole-game load is in hand: its stations ahead have arrived, its hold is armed, or its solve's hold has not ended yet. */
+  private inGameLoad(): boolean {
+    return !!this.hold || gameLoadArmed() || !!(this.ahead && !this.ahead.arrived);
   }
 
   // --- Loading only what is needed (T-149) -------------------------------------------------------
@@ -1481,12 +1529,17 @@ class DemandClient {
     return this.opened.has(item) || this.bareOpen.has(item as CityId);
   }
 
-  /** T-325: `city` is answered by the aux worker's bare copy: open bare, and not covered by the
-   * solve shown (a city reached since stays bare until a shown solve covers it). */
+  /** T-325: `city` is answered by the aux worker's bare copy: open bare, and the figures it shows are no solve's that
+   * covers it (`solvedShown`; a city reached since stays bare until one is). */
   private isBare(city: CityId): boolean {
-    if (!this.bareOpen.has(city)) return false;
+    return this.bareOpen.has(city) && !this.solvedShown(city);
+  }
+  /** T-4501: zone `id` shows the figures of a solve that covers it: the focus pool's (T-2045), its cluster's final
+   * (T-392) or the solve shown's */
+  private solvedShown(id: CityId): boolean {
+    if ((this.fpool?.alive && this.fshown.has(id)) || this.cityVersion.has(id)) return true;
     const v = demandView.peek()?.version;
-    return !this.log.find((s) => s.version === v)?.cities.includes(city);
+    return !!this.log.find((s) => s.version === v)?.cities.includes(id);
   }
 
   /** The newest service: waiting for packs, or the one being solved. */
@@ -1546,10 +1599,18 @@ class DemandClient {
     if (reached?.size) addOpened(reached);
     for (const id of need) this.want(id, reached === null ? null : reached.has(id));
     if (this.nearbyOpen()) for (const id of nearbyZones.peek()) this.want(id, !!reached?.has(id));
+    this.bareForBubbles();
     this.openCrossed(reached);
     this.flush();
     this.progress();
     this.sweep();
+    this.noteMarkets();
+  }
+
+  /** T-4502: a wanted market pack is on its way into a solve (`marketComing`); none is solved while idle */
+  private noteMarkets() {
+    const on = !this.idle() && this.marketWanted.some((id) => this.fetching.has(marketItem(id)));
+    if (on !== marketComing.peek()) marketComing.value = on;
   }
 
   // --- Level of detail (T-1223, notes/T-1206.md) -------------------------------------------------
@@ -1654,7 +1715,7 @@ class DemandClient {
     clearTimeout(this.lodTimer);
     this.lodTimer = 0;
     // (a game loading makes its first fine set from its own reach, in `ensure` or `stationsAhead`)
-    if (this.lod === "fine" || this.failed || this.hold || this.cacheSolve || gameLoadArmed() || (this.ahead && !this.ahead.arrived)) return;
+    if (this.lod === "fine" || this.failed || this.inGameLoad() || this.cacheSolve) return;
     if (this.lod === "auto" && !this.lodZones) return;
     const now = Date.now();
     // T-2180: no level changes while edits settle (the edit note's figures would mix them in), and
@@ -1771,28 +1832,23 @@ class DemandClient {
     const keep = new Set<string>([...this.viewedSet(), ...nearbyZones.peek(), ...reached]);
     if (this.job) for (const id of this.job.items) keep.add(id);
     for (const id of this.marketZones(this.latest())) keep.add(marketItem(id));
-    // T-4202: while a save loaded in a running game has its network on the way, the reach above is the last game's: the
-    // packs opening ahead for the save (`stationsAhead`) stay, or each worker opens them twice
-    const a = this.ahead;
-    if (a && !a.arrived) {
-      for (const id of this.prefetched) keep.add(id);
-      for (const id of a.markets) keep.add(marketItem(id));
-    }
     return keep;
   }
 
   /** Close the packs no longer needed (CLOSE_MS, KEEP_SPARE), and bare copies the solves have made
-   * redundant. Not before startup has finished nor in a loaded game's hold; `?perfOff=close` never. */
+   * redundant. Not before startup has finished nor while a game is loading (`inGameLoad`); `?perfOff=close` never. */
   private sweep() {
     clearTimeout(this.closeTimer);
     this.closeTimer = 0;
     if (perfOff("close") || this.failed || startup.peek() === "failed") return;
     // (T-1366: tried again after, as nothing else may ask: a still view in a paused game, an earlier game's markets)
-    if (this.ready < this.workers.length || this.held || startup.peek() !== "ready" || this.hold) return void (this.closeTimer = setTimeout(() => this.sweep(), MEM_RETRY_MS) as unknown as number);
+    // (T-1634, T-4202: not while a save is loading ahead of its network or held, when `knownReach` is still the last game's)
+    if (this.ready < this.workers.length || this.held || startup.peek() !== "ready" || this.inGameLoad()) return void (this.closeTimer = setTimeout(() => this.sweep(), MEM_RETRY_MS) as unknown as number);
     const keep = this.keepSet();
     if (!keep) return;
     const now = performance.now();
-    for (const id of keep) this.lastNeeded.set(id, now);
+    this.stillWanted(this.lastNeeded, this.keptAtSweep, keep, now);
+    this.keptAtSweep = keep;
     const last = (id: string) => this.lastNeeded.get(id) ?? 0;
     // a zone open bare and in every worker whose shown solve covers it: the bare copy answers nothing
     const redundant = [...this.bareOpen.keys()].filter((id) => this.opened.has(id) && !this.isBare(id));
@@ -1806,6 +1862,16 @@ class DemandClient {
     spare.forEach((id, i) => {
       if (i >= KEEP_SPARE || now - last(id) >= CLOSE_MS) (this.opened.has(id) ? full : bare).push(id);
       else next = Math.min(next, last(id) + CLOSE_MS);
+    });
+    // T-4501: the bare copy of a zone open in every worker (`bubblesBare`, `bareFirst`) is kept while its bubbles are
+    // drawn, then closes as a spare zone's does: its zone, reached, is always kept
+    const drawn = new Set<string>(this.drawnZones());
+    this.stillWanted(this.lastDrawn, this.drawnAtSweep, drawn, now);
+    this.drawnAtSweep = drawn;
+    const drawnAt = (id: CityId) => this.lastDrawn.get(id) ?? 0;
+    [...this.bareOpen.keys()].filter((id) => this.opened.has(id) && keep.has(id) && !drawn.has(id)).sort((a, b) => drawnAt(b) - drawnAt(a)).forEach((id, i) => {
+      if (i >= KEEP_SPARE || now - drawnAt(id) >= CLOSE_MS) bare.push(id);
+      else next = Math.min(next, drawnAt(id) + CLOSE_MS);
     });
     const markets: CityId[] = [];
     for (const item of this.opened) {
@@ -1823,6 +1889,18 @@ class DemandClient {
   private logLoad(item: string, bare: boolean, at: "openedAt" | "closedAt") {
     const log = lastLoad(this.start.loads, (l) => l.item === item && !!l.bare === bare);
     if (log && (at === "closedAt" || log.openedAt === undefined)) log[at] = performance.now();
+  }
+
+  /** T-4501: when each zone's bubbles were last drawn, as `sweep` saw */
+  private lastDrawn = new Map<string, number>();
+  /** what `sweep` last kept, and the zones it saw drawn */
+  private keptAtSweep = new Set<string>();
+  private drawnAtSweep = new Set<string>();
+  /** `ids` are wanted now (`at`), and those wanted at the last sweep (`last`) were until now: the pan or edit that ends a
+   * want is what sweeps, and a zone in view for minutes with no sweep would otherwise close as soon as it is left */
+  private stillWanted(at: Map<string, number>, last: Set<string>, ids: Set<string>, now: number) {
+    for (const id of last) if (!ids.has(id)) at.set(id, now);
+    for (const id of ids) at.set(id, now);
   }
 
   /** Close zones open bare in the aux worker; their figures stay shown. */
@@ -1863,6 +1941,7 @@ class DemandClient {
     }
     const alsoBare = ids.filter((id) => this.bareOpen.has(id));
     if (alsoBare.length) this.closeBare(alsoBare);
+    this.noteMarkets();
   }
 
   /** T-351: the reach as far as opening a pack goes. A new game's (`?new=1`) is known to be empty
@@ -2129,7 +2208,7 @@ class DemandClient {
           const copy = own.slice(0);
           this.fetchingBare.add(id);
           this.start.loads.push({ item: id, requestedAt: log.requestedAt, downloadedAt: log.downloadedAt, bare: true });
-          this.workers[this.auxAt].postMessage({ kind: "open", packs: [{ ...pack, bin: copy }], bare: true } satisfies ToDemand, [copy]);
+          this.workers[this.auxAt].postMessage({ kind: "open", packs: [{ ...pack, bin: copy }], bare: true, ...(this.firstZones().includes(id) ? { first: true } : {}) } satisfies ToDemand, [copy]);
         }
         // T-1223: at the level the fine set gives it now
         const level = this.levelFor(id);
@@ -2139,14 +2218,56 @@ class DemandClient {
       }
       const msg: ToDemand = { kind: "open", packs: [pack], bare: true, ...(this.firstZones().includes(id) ? { first: true } : {}) };
       this.workers[this.auxAt].postMessage(msg, [own]);
-    // i18n-ignore: a stored name or a developer diagnostic
-    }).catch((err) => { this.unreachable(id, id, `city pack ${id}: ${String(err)}`); this.postMarkets(); });
+    }).catch((err) => {
+      const why = `city pack ${id}: ${String(err)}`; // i18n-ignore: a developer diagnostic
+      if (mode === "bare" && this.fetching.has(id)) return this.bareMissed(id, why);
+      this.unreachable(id, id, why);
+      this.postMarkets();
+    });
   }
 
-  /** A zone about to open in every worker that an edit's solve would find with no figures shown (`dispatch`). */
+  /** A zone about to open in every worker that an edit's solve would find with no figures shown (`dispatch`), or one whose
+   * bubbles want a bare copy again (`bubblesBare`). */
   private bareFirst(id: CityId): boolean {
-    return !this.hold && !!demandView.peek()?.final && !cityDemandViews.peek().has(id) && !this.bareOpen.has(id) && !this.bareKept.has(id);
+    return (this.bareAfterFinal() && !cityDemandViews.peek().has(id) && !this.bareOpen.has(id) && !this.bareKept.has(id)) || this.bubblesBare(id);
   }
+  /** outside a load, with a final result shown */
+  private bareAfterFinal(): boolean {
+    return !this.inGameLoad() && !!demandView.peek()?.final;
+  }
+
+  /** The zones whose bubbles are drawn: the zone in view and those beside it. */
+  private drawnZones(): CityId[] {
+    return [...this.viewedSet(), ...(this.nearbyOpen() ? nearbyZones.peek() : [])];
+  }
+
+  /**
+   * T-4501: zone `id`'s bubbles are drawn and a station reaches it whose figures shown are no solve's covering it
+   * (`solvedShown`), with no bare copy open: one opens again in the aux worker (`isBare`), as for a zone no station
+   * reaches, until they are.
+   * Its figures kept from a closed bare copy (`bareKept`) show meanwhile; its bubbles otherwise wait for that solve (after
+   * a restarted edit its final: minutes on a big save on one solving worker). `?perfOff=bubblesBare` off.
+   */
+  private bubblesBare(id: CityId): boolean {
+    if (perfOff("bubblesBare") || !this.bareAfterFinal() || this.bareOpen.has(id) || this.fetchingBare.has(id) || this.broken.has(id)) return false;
+    if ((this.bareMiss.get(id)?.until ?? 0) > performance.now()) return false;
+    return this.drawnZones().includes(id) && !this.solvedShown(id);
+  }
+  /** T-4501: a zone sent to every worker before it was drawn, or left out by the final just shown (one sent now takes its
+   * copy from the download, `bareFirst`) */
+  private bareForBubbles() {
+    for (const id of this.drawnZones()) if (this.levelPosted.has(id) && this.bubblesBare(id)) this.fetchCity(id, "bare");
+  }
+  /** T-4501: a bare copy wanted beside the zone's open in every worker (`bubblesBare`, `bareFirst`) could not be had:
+   * the zone stays as it is in every worker, its bubbles wait for the solve that covers it, and the copy is asked for
+   * again at the first `ensure` after BROKEN_RETRY_MS (each miss the next wait) */
+  private bareMissed(id: CityId, why: string) {
+    console.warn("demand:", why);
+    this.fetchingBare.delete(id);
+    const tries = (this.bareMiss.get(id)?.tries ?? 0) + 1;
+    this.bareMiss.set(id, { tries, until: performance.now() + BROKEN_RETRY_MS[Math.min(tries, BROKEN_RETRY_MS.length) - 1] });
+  }
+  private bareMiss = new Map<CityId, { tries: number; until: number }>();
 
   /** T-377: a zone's market pack, to every solving worker. */
   private fetchMarket(id: CityId) {
@@ -2258,6 +2379,8 @@ class DemandClient {
   private openRejected(r: OpenRejected, bare: boolean) {
     const item = r.market ? marketItem(r.id) : r.id;
     if (this.broken.has(item)) return;
+    // (T-4501: a bare copy beside the zone's open in every worker: only the copy is missed; that open says for the pack)
+    if (bare && !r.market && this.fetching.has(r.id)) return this.bareMissed(r.id, `city pack ${r.id} would not open bare: ${r.error}`); // i18n-ignore
     const fails = (this.openFails.get(item) ?? 0) + 1;
     this.openFails.set(item, fails);
     if (!bare) {
@@ -2341,10 +2464,13 @@ class DemandClient {
     for (const [id, f] of Object.entries(figures)) {
       this.bareOpen.set(id, f);
       this.bareKept.delete(id);
+      this.bareMiss.delete(id);
       if (this.openFails.delete(id)) this.recovered(id);
       this.logLoad(id, true, "openedAt");
     }
     this.addBareViews();
+    // (T-4501: a zone reached since the solve shown, whose bubbles asked and found nothing, asks again)
+    if (this.drawnZones().some((id) => id in figures && this.fetching.has(id))) demandAskTurn.value++;
     this.settleWaiters();
     if (trackZones.peek().built.size) this.ensure(); // T-1047: the next zone track crosses
   }
@@ -2529,12 +2655,16 @@ class DemandClient {
   }
 
   /** T-325: whether a load needs a solve to finish: at startup, in a game load's hold, or when a
-   * city of it must be covered by the solves (not a zone opened bare). */
+   * city of it must be covered by the solves (not a zone opened bare) and has no figures on the map yet. */
   private jobNeedsSolve(job: NonNullable<DemandClient["job"]>): boolean {
     // (T-2552: and a game load whose network has not arrived: the network in hand is the last game's)
     if (job.startup || this.hold || (job.wait !== null && gameLoadArmed())) return true;
     const need = this.solveNeed(this.latest());
-    return !need || job.cities.some((id) => need.has(id));
+    // T-4359: a city with figures shown (its bare ones: a zone opens bare first) is loaded once its packs are open. The solve
+    // that takes it in is then an edit's, which publishes nothing before its final, so waiting on it would keep "Loading
+    // data" up, its bar full, for a whole re-solve; the status tag says that wait is calculating trips.
+    const shown = cityDemandViews.peek();
+    return !need || job.cities.some((id) => need.has(id) && !shown.has(id));
   }
 
   private newJob(atStartup: boolean): NonNullable<DemandClient["job"]> {
@@ -2571,6 +2701,8 @@ class DemandClient {
   /** T-343: every zone fetched (in every worker or bare) whose figures have not arrived, with its
    * share done (game/loading.ts `zoneLoads`): the load in hand's for its zones, else its own
    * download and opening, each weighted by its expected time as the load's are. */
+  /** T-3882: since when a cached result has been shown with its network's solve not sent (`zoneProgress`) */
+  private pendingSince: number | undefined;
   private zoneProgress() {
     const shown = cityDemandViews.peek(), now = performance.now();
     const next = new Map<CityId, number>();
@@ -2588,7 +2720,16 @@ class DemandClient {
     // T-4264: the running solve's share by its units, where they bound its time left (null otherwise): a zone's bar
     // waiting on it passes half only on this
     const unitsShare = s && units?.bounded ? Math.max(1, now - s.sentAt) / (Math.max(1, now - s.sentAt) + units.ms) : null;
-    const left = st && s?.barrier && !s.rough ? { version: s.version, leftMs: nextLeft(was?.version === s.version ? was.leftMs : null, byUnits ?? st.left, was ? now - was.at : 0), at: now, bounded: byUnits !== null && !!units?.bounded } : null;
+    let left = st && s?.barrier && !s.rough ? { version: s.version, leftMs: nextLeft(was?.version === s.version ? was.leftMs : null, byUnits ?? st.left, was ? now - was.at : 0), at: now, bounded: byUnits !== null && !!units?.bounded } : null;
+    // T-3882: a cached result shown, its network's whole solve not sent yet (the packs still opening): no unit measures it,
+    // so a solve as this browser last took one stands in, counted down from when the wait began (never bounded)
+    const net = this.latest();
+    if (!left && (!s || s.rough) && net && demandUpdating.peek() && this.cacheShown()) {
+      this.pendingSince ??= now;
+      const since = now - this.pendingSince;
+      const target = Math.max(solveEstimate(stopCount(net), "all") - since, 0.2 * since);
+      left = { version: -1, leftMs: nextLeft(was?.version === -1 ? was.leftMs : null, target, was ? now - was.at : 0), at: now, bounded: false };
+    } else this.pendingSince = undefined;
     // (an estimate that only counts down is not worth a render: the bars and the note count down between)
     const ends = (a: { leftMs: number | null; at: number }, b: { leftMs: number | null; at: number }) => (a.leftMs === null) === (b.leftMs === null) && Math.abs((a.at + (a.leftMs ?? 0)) - (b.at + (b.leftMs ?? 0))) < 1000;
     if (!left || !was || left.version !== was.version || !ends(left, was) || left.bounded !== was.bounded) solveLeft.value = left;
@@ -2614,8 +2755,13 @@ class DemandClient {
         f = this.job!.best;
         steps.set(id, { step: load?.step ?? STAGE_TEXT.data, leftMs: load?.leftMs ?? null, at: now });
       } else {
-        // (open and in the running solve: waiting for that, whatever its share says; else for the packs)
-        steps.set(id, this.isOpen(id) && st && s?.cities.includes(id) ? solving : { step: STAGE_TEXT.data, leftMs: null, at: now });
+        // (a zone a solve covers opens in every solving worker: their acks are its real progress)
+        const toSolve = !!sn?.has(id);
+        const covered = !!s && !s.rough && s.cities.includes(id);
+        // T-4359: once open where the solves need it, it waits on the calculation, never on its packs (an edit's solve has no
+        // `st`; its time left is its workers' units)
+        const calc = (toSolve && this.opened.has(id)) || (this.isOpen(id) && !!st && covered);
+        steps.set(id, !calc ? { step: STAGE_TEXT.data, leftMs: null, at: now } : covered && st ? solving : { step: STAGE_TEXT.demand, leftMs: covered ? units?.ms ?? null : null, at: now });
         let got = 0, total = 0, at = Infinity;
         for (const file of [`${id}.json`, `${id}.bin`]) {
           const d = this.downloads.get(file);
@@ -2626,15 +2772,13 @@ class DemandClient {
         const dlMs = at === Infinity ? 300 : dl >= 1 || got === 0 ? Math.max(300, now - at) : (now - at) / dl;
         const openMs = Math.max(300, (bytes ?? (total || GUESS_BYTES)) / 1e6 * OPEN_MS_PER_MB.city);
         const log = lastLoad(this.start.loads, (l) => l.item === id && l.downloadedAt !== undefined && !l.openedAt);
-        // (a zone a solve covers opens in every solving worker: their acks are its real progress)
-        const toSolve = !!sn?.has(id);
         const acked = toSolve ? Math.min(1, 0.9 * (this.packAcks.get(id) ?? 0) / this.solvingHolders(id).length) : 0;
         const open = this.isOpen(id) ? 1 : Math.max(acked, log ? Math.min(STEP_CAP, (now - log.downloadedAt!) / openMs) : 0);
         // T-2552: and it waits for that solve: the one running, to its final with the barrier and to its first
         // round without, else the next, expected as the solves before it took
         let solveMs = 0, solve = 0;
         if (toSolve) {
-          if (s && !s.rough && s.cities.includes(id)) {
+          if (covered && s) {
             const zs = st ?? solveStage(s.sentAt, s.roundAt, s.published, s.byRound[s.published + 1]?.filter(Boolean).length ?? 0, s.roundFirstAt, READY_ROUND, solveEstimate(stopCount(s.svc)), loadPace().later, now, PERIODS.length, solveWaves, setupOf(s));
             solveMs = zs.ms;
             solve = zs.share;
@@ -2743,6 +2887,7 @@ class DemandClient {
           game: net - job.since > 200 ? (net - job.since) / GAME_MS : pace.game,
           solve: job.modelSolve && end - data > PACE_SOLVE_MS ? (end - data) / job.modelSolve : pace.solve,
           later: r?.measured && r.first > 0 && end - data > PACE_SOLVE_MS ? r.rest / r.first : pace.later,
+          lateRate: (end - data > PACE_SOLVE_MS ? lateRateOf(s, this.computeN) : null) ?? pace.lateRate,
         });
       }
       // remembered for the next load's estimate (T-243): a startup's solve, so it describes the
@@ -2804,8 +2949,14 @@ class DemandClient {
     // T-1479 (T-890): a game's solve with nothing remembered of it, from the solve model fitted on
     // measured loads, scaled by how this browser's last solve compared with that model
     const gameLoad = !!this.hold || gameLoadArmed();
-    if (netIn && stops !== null && sn) job.modelSolve ??= solveModelMs(stops, sn.size);
-    const prior = !needsSolve ? 0 : was ? was.demand : sn?.size === 0 ? SOLVE_MS.base : gameLoad && job.modelSolve !== undefined ? job.modelSolve * job.pace.solve : solveEstimate(stops, gameLoad);
+    // (T-4211: the model's loads ran on SOLVE_FIT_WORKERS: on fewer workers a solve takes longer, which a first load of a big save met as a guess half the wait)
+    const onWorkers = solveRate(this.computeN) / solveRate(SOLVE_FIT_WORKERS);
+    if (netIn && stops !== null && sn) job.modelSolve ??= solveModelMs(stops, sn.size) * onWorkers;
+    // T-5327: until the network is in (on a big save most of the wait before the solve), the save's built stations, sent
+    // as soon as it is decoded, size the model: a station for a stop, one zone until their reach is worked out
+    const saveAhead = !netIn && gameLoad ? this.aheadSize() : null;
+    const model = job.modelSolve ?? (saveAhead ? solveModelMs(saveAhead.stations, saveAhead.zones ?? 1) * onWorkers : undefined);
+    const prior = !needsSolve ? 0 : was ? was.demand : sn?.size === 0 ? SOLVE_MS.base : gameLoad && model !== undefined ? model * job.pace.solve : solveEstimate(stops, gameLoad);
     let solveMs = prior, solve = 0, solveLeft = prior;
     // T-4347: the time left shows from the start, on `prior` until the workers' units tell (T-4209 held it back: a guess of
     // 3 min became 8 on asianita; a rough figure that is then corrected beats a blank one, and the bar stays under half
@@ -2868,13 +3019,13 @@ class DemandClient {
     const fraction = Math.min(0.99, stagedFraction(shares, parts));
     barPlace(job, fraction, viaCache ? null : bounded);
     // T-1479: the time left, each stage's expected time less its time so far; a stage running late is
-    // guessed to go on a share of its time so far. Unknown on a first load until its network is in.
+    // guessed to go on a share of its time so far. Unknown on a first load until its stations ahead or network are in.
     // T-1654: always a figure; a late round is estimated from the periods landed (`solveStage`).
     let target: number | null = null;
     if (viaCache) {
       const sinceGame = now - job.since, sinceReady = ready === undefined ? 0 : now - ready;
       target = (netIn ? 0 : Math.max(gameExp - sinceGame, 0.2 * sinceGame)) + (downloaded ? 0 : Math.max(300, dlMs - dlElapsed)) + (shown ? 0 : Math.max(CACHE_SHOW_MS - sinceReady, 0.2 * sinceReady));
-    } else if (netIn || was) {
+    } else if (netIn || was || saveAhead) {
       const sinceGame = now - job.since;
       const gameLeft = netIn ? 0 : Math.max(gameExp - sinceGame, 0.2 * sinceGame);
       const dataExp = was?.data ?? dataMs * job.pace.data;
@@ -3217,7 +3368,7 @@ class DemandClient {
   private selFirst: CityId | null = null;
 
   /** Stop the pool; also called for a load that cannot finish for another reason (T-950). */
-  fail(why: string) {
+  fail(why: string, updated = false) {
     if (!this.status.startsWith("failed")) this.statusBefore = this.status;
     this.status = "failed: " + why;
     demandUpdating.value = false;
@@ -3236,7 +3387,7 @@ class DemandClient {
     this.pushed.clear();
     zoneLoads.value = new Map();
     console.error("demand:", why);
-    loadFailed(why);
+    loadFailed(why, false, updated);
   }
 
   // --- T-1174: a worker whose WASM panicked is replaced ---------------------------------------------
@@ -3314,7 +3465,12 @@ class DemandClient {
   private scriptFailed(i: number) {
     if (this.failed) return;
     const k = this.scriptTries[i] ?? 0;
-    if (k >= SCRIPT_WAITS_MS.length) return this.fail(`worker ${i}: its code could not be downloaded`); // i18n-ignore
+    if (k >= SCRIPT_WAITS_MS.length) {
+      // T-4618: a file gone from the server because the game was published again says so, instead of a download error
+      const why = `worker ${i}: its code could not be downloaded`; // i18n-ignore
+      void buildChanged().then((updated) => { if (!this.failed) this.fail(why, updated); });
+      return;
+    }
     this.scriptTries[i] = k + 1;
     const dead = this.workers[i];
     setTimeout(() => { if (this.workers[i] === dead) this.workerDied(i, "its code did not download", false, true); }, SCRIPT_WAITS_MS[k]); // i18n-ignore
@@ -4541,13 +4697,40 @@ class DemandClient {
     return !!this.fpool?.alive && ((this.fsolve?.svc === svc && this.fsolve.cities[0] === id) || this.fshown.get(id)?.s.svc === svc);
   }
 
-  /** The zone in view, reached and with no settled figures, is solved in the focus pool. */
+  /**
+   * T-4501: the zone the focus pool solves now: the one refined aside (T-2605); else the zone in view until the pool has
+   * shown it a round, then the city view's zone while the load's solve covers it and shows it nothing. The main pool
+   * gives such a zone figures only at its cluster's round 0, on one worker a whole solve's first round; alone it takes
+   * its own time. Not where the main pool solves its cluster ahead (T-2459: the card then
+   * waits for the zone in view's last focus round), nor with a cached result shown (its figures are final).
+   */
+  private focusTarget(svc: Service | null, early: boolean): CityId | null {
+    if (this.frefine) return this.frefine;
+    const view = viewedZone.peek() && zonesLoadForView.peek() ? activeCity.peek() : null;
+    const sel = early || !svc || perfOff("focusSelected") || this.cacheShown() ? null : this.selectedZone();
+    if (!sel) return view;
+    const need = this.solveNeed(svc);
+    if (view && need?.has(view) && !this.fshown.has(view)) return view;
+    const f = this.fsolve;
+    if (f?.svc === svc && f.cities[0] === sel) return sel;
+    const s = this.cur;
+    const main = s && !s.rough && s.svc === svc && s.cities.includes(sel) ? s : null;
+    if (main && this.selectedAhead(main) && main.ahead?.cities.includes(sel)) return view;
+    const round = main ? (main.ahead?.cities.includes(sel) ? main.clusterRes?.get(main.ahead.key)?.published ?? -1 : main.published) : -1;
+    const shown = round >= 0 && cityDemandViews.peek().has(sel);
+    return need?.has(sel) && !this.fshown.has(sel) && !shown ? sel : view;
+  }
+
+  /** The zone in view, reached and with no settled figures, is solved in the focus pool; T-4501: then the city view's
+   * zone (`focusTarget`). */
   private focusSoon() {
-    const p = this.fpool, id = this.frefine ?? activeCity.peek();
-    if (!p?.alive || (!this.frefine && (!viewedZone.peek() || !zonesLoadForView.peek()))) return;
+    const p = this.fpool;
+    if (!p?.alive) return;
     // T-2533: before the loading game's network, its pack opens there already if the save's stations reach the zone
     const a = this.ahead, early = gameLoadArmed() && !!a && !a.arrived;
     const svc = early ? null : this.latest();
+    const id = this.focusTarget(svc, early);
+    if (!id) return;
     if (!(svc ? this.solveNeed(svc) : early ? this.reachedSet(a!.svc) : null)?.has(id)) return;
     if (focusZones.peek().get(id) || (this.fsolve?.cities[0] === id && this.fsolve.svc === svc)) return;
     if (!p.holds(id)) {
@@ -4654,6 +4837,7 @@ class DemandClient {
       this.progress();
       this.checkHold();
       this.retireFocus();
+      this.focusSoon(); // T-4501: the city view's zone next, once the zone in view has a round
     });
   }
 
@@ -4825,7 +5009,7 @@ class DemandClient {
       return;
     }
     if (msg.kind === "ready") {
-      this.start.workers[i] = { wasmMs: msg.wasmMs, openMs: msg.openMs, warmMs: msg.warmMs, memBytes: msg.memBytes };
+      this.start.workers[i] = { wasmMs: msg.wasmMs, openMs: msg.openMs, warmMs: msg.warmMs, memBytes: msg.memBytes, ...(msg.maxMemBytes !== undefined ? { maxMemBytes: msg.maxMemBytes } : {}) };
       this.noteMem(i, msg.memBytes, msg.heap);
       // T-173: worker 0 has warmed the everyday code up; the held city packs may go
       if (i === 0 && this.held) { const held = this.held; this.held = null; held.forEach((send) => send()); this.postMarkets(); }
@@ -4918,7 +5102,7 @@ class DemandClient {
     if (msg.kind === "work") {
       if (i >= this.computeN) return;
       const w = (s.work ??= []);
-      w[i] = { stage: msg.stage, busy: msg.busy, done: msg.done, of: msg.of, unitMs: msg.unitMs, at: performance.now(), left: msg.left, blind: msg.blind, cur: msg.cur, curSize: msg.curSize, sizeMs: msg.sizeMs, blindLate: msg.blindLate, viewBlindLate: msg.viewBlindLate, curLate: msg.curLate, sizeMsLate: msg.sizeMsLate, ran: msg.ran, ranExp: msg.ranExp, ranN: msg.ranN, viewLeft: msg.viewLeft, viewBlind: msg.viewBlind, curView: msg.curView, leftQ: msg.leftQ, ranQ: msg.ranQ, expQ: msg.expQ, nQ: msg.nQ, curQ: msg.curQ };
+      w[i] = { stage: msg.stage, busy: msg.busy, done: msg.done, of: msg.of, unitMs: msg.unitMs, at: performance.now(), left: msg.left, blind: msg.blind, cur: msg.cur, curSize: msg.curSize, sizeMs: msg.sizeMs, blindLate: msg.blindLate, viewBlindLate: msg.viewBlindLate, curLate: msg.curLate, sizeMsLate: msg.sizeMsLate, sizedLate: msg.sizedLate, ran: msg.ran, ranExp: msg.ranExp, ranN: msg.ranN, viewLeft: msg.viewLeft, viewBlind: msg.viewBlind, curView: msg.curView, leftQ: msg.leftQ, ranQ: msg.ranQ, expQ: msg.expQ, nQ: msg.nQ, curQ: msg.curQ };
       if (!msg.busy && msg.done[0] + msg.done[1] > 0) s.lastUnitAt = w[i].at;
       if (!msg.busy && msg.stage === 0 && msg.done[0] > 0) s.localEndAt = w[i].at;
       if (msg.busy && msg.stage === 1 && s.wholeAt === undefined) s.wholeAt = w[i].at;
@@ -5520,18 +5704,18 @@ class DemandClient {
     const day = shownDay.peek();
     const src = this.cityVersion.get(other ?? activeCity.peek()); // T-392, as in cellModes
     const at = src !== undefined ? shownTarget(src, ROUNDS, version) : shownTarget(version, round);
-    const key = `${version}:${round}:${day}:${purpose}:${src ?? ''}`;
+    // (T-4501: and by whether the zone's bare copy answers, which can open while the first ask waits on a busy worker)
+    const city = other ?? activeCity.peek(), bare = this.isBare(city);
+    const key = `${version}:${round}:${day}:${purpose}:${src ?? ''}:${bare ? "b" : ""}`;
     const cached = other === undefined ? this.purposeP.get(key) : undefined;
     if (cached) return cached;
     const p = (async (): Promise<CellModes | null> => {
-      const city = other ?? activeCity.peek();
       if (purpose === "work") return this.cellModes(false, other);
       const cells = await this.cityCells(other);
       if (!cells) return null;
       // a shown purpose may count more than one of the model's (school and university, T-192)
       const kinds = membersOf(purpose).map((m) => EVERYDAY_KEYS.indexOf(m)).filter((k) => k >= 0);
       let modes = new Float32Array(8 * cells.n);
-      const bare = this.isBare(city);
       for (const kind of kinds) {
         if (bare) {
           // T-325: the aux worker's no-rail pass, one part per solving worker's periods
@@ -5551,7 +5735,8 @@ class DemandClient {
       // T-3503: the purpose's trips with other places (airports' at their terminals, by the local legs)
       const tg = other === undefined ? this.liveAt(at) : at, local = kinds.includes(AIRPORT_KIND) ? modes.slice() : null;
       await this.regionalInto(modes, city, at.version, other, tg, kinds.reduce((b, k) => b | (1 << (2 + k)), 0));
-      if (local) await this.airportAcross(modes, local, cells, city, at.version, other, tg);
+      if (local && this.lastLegs(city, at.version)) this.addLastAir(modes, city);
+      else if (local) await this.airportAcross(modes, local, cells, city, at.version, other, tg);
       if (!stillShown(other, city, version, day)) return null;
       return cellModesOf(version, day, modes);
     })();
@@ -5614,6 +5799,10 @@ class DemandClient {
   /** T-4277: what `airportAcross` last added to a zone's bubbles, by zone and day (`city:day`), for while the workers
    * solve the zone again, as `lastReg` is for the rest of its trips with other places */
   private lastAir = new Map<string, { n: number; at: Int32Array; add: Float64Array }>();
+  private addLastAir(modes: Float32Array, city: CityId) {
+    const last = this.lastAir.get(`${city}:${shownDay.peek()}`);
+    if (last && last.n === modes.length) for (let i = 0; i < last.at.length; i++) modes[last.at[i]] += last.add[i];
+  }
 
   /** T-3503: the trips with other places added to a zone's legs of every purpose (`everydayToo`) or
    * of work alone: under every purpose the airports' from across the zone line too, at their
@@ -5621,14 +5810,10 @@ class DemandClient {
   private async withRegional(modes: Float32Array, city: CityId, version: number, other: CityId | undefined, t: Target, everydayToo: boolean): Promise<void> {
     await this.regionalInto(modes, city, version, other, t, everydayToo ? REG_ALL : REG_COMMUTES);
     if (!everydayToo || AIRPORT_KIND < 0) return;
-    const key = `${city}:${shownDay.peek()}`;
     // (T-4265: while the workers solve the zone again, the last answer alone: their airport legs would come back empty
     // after a pass)
-    if (this.gone(city, version)) {
-      const last = this.lastAir.get(key);
-      if (last && last.n === modes.length) for (let i = 0; i < last.at.length; i++) modes[last.at[i]] += last.add[i];
-      return;
-    }
+    if (this.lastLegs(city, version)) return this.addLastAir(modes, city);
+    const key = `${city}:${shownDay.peek()}`;
     const [air, cells] = await Promise.all([this.purposeModes("airport", other), this.cityCells(other)]);
     if (!air || !cells) return;
     const w = concat([air.homeRail, air.homeWalk, air.homeDrive, air.workRail, air.workWalk, air.workDrive, air.homeNone, air.workNone]);
@@ -5666,19 +5851,19 @@ class DemandClient {
    */
   private async regionalInto(modes: Float32Array, city: CityId, version: number, other: CityId | undefined, t: Target | undefined, kinds: number): Promise<void> {
     const n = modes.length / 8;
-    // T-4265: while the workers solve the zone again, the last answer alone (none for a zone not asked about before): they
-    // no longer hold the market's figures of `version`, and the question would wait behind a pass for nothing
-    const gone = this.gone(city, version);
-    if (gone && !this.lastReg.has(`${city}:${kinds}:${shownDay.peek()}`)) return;
-    let z = await this.zoneSq(city, version, other, gone);
+    // T-4265, T-4501 (`lastLegs`): the last answer alone (none for a zone not asked about before), while the workers' answer
+    // would wait behind their pass for figures they no longer hold, or of the network before the line that reached the zone
+    const last = this.lastLegs(city, version);
+    if (last && !this.lastReg.has(`${city}:${kinds}:${shownDay.peek()}`)) return;
+    let z = await this.zoneSq(city, version, other, last);
     if (z && z.sq.length !== n) {
       // the zone was opened again with another set of cells (demandLod.ts)
       this.zsq.delete(city);
-      z = await this.zoneSq(city, version, other, gone);
+      z = await this.zoneSq(city, version, other, last);
     }
     if (!z || z.sq.length !== n) return;
     const m = z.xy.length / 2, xy = z.xy;
-    const replies = gone ? [] : await this.ask((id) => ({ kind: "regLegs", id, version, xy, kinds }), undefined, [], other, t);
+    const replies = last ? [] : await this.ask((id) => ({ kind: "regLegs", id, version, xy, kinds }), undefined, [], other, t);
     const key = `${city}:${kinds}:${shownDay.peek()}`;
     let sum: Float64Array | undefined = new Float64Array(6 * m), mask = 0;
     for (const r of byMask(replies)) {
@@ -5733,14 +5918,17 @@ class DemandClient {
     // T-2476: one that waits is keyed by its solve and round alone, since the view shown moves on
     // meanwhile wherever that solve's own rounds are the view: the focus pool's alone, its round 0 asked
     // as the solve was sent came a round late, 9-20 s)
-    const keyAt = (r: number, wait: boolean) => (wait && !perfOff("lengths0") ? `${city}:${day}:${at.version}:${r}:w` : `${city}:${version}:${round}:${day}:${at.version}:${r}:${wait ? "w" : ""}`);
+    // (T-2453: a zone open bare whose figures shown are of no solve, while a solve with it runs: that solve's; T-4501: keyed
+    // by it, as the bare copy can open while the first ask waits on a busy worker)
+    const bare = this.isBare(city) && !at.solve?.cities.includes(city), b = bare ? "b" : "";
+    const keyAt = (r: number, wait: boolean) => (wait && !perfOff("lengths0") ? `${city}:${day}:${at.version}:${r}:w${b}` : `${city}:${version}:${round}:${day}:${at.version}:${r}:${wait ? "w" : ""}${b}`);
     const key = keyAt(at.round, at.wait);
     const had = this.lengthsP.get(key);
     // T-2453: as `viaRound`: the round shown's answer, when it was asked for in time (`lengthsAhead`),
     // with the next round's asked for at once
     const shown = at.wait && at.shown !== undefined && at.shown >= 0 ? this.lengthsP.get(keyAt(at.shown, true)) : undefined;
     if (had) return shown ?? had;
-    const p = this.lengthsRun(city, day, version, at);
+    const p = this.lengthsRun(city, day, version, at, bare);
     this.lengthsP.set(key, p);
     if (this.lengthsP.size > 12) this.lengthsP.delete(this.lengthsP.keys().next().value!);
     p.then((v) => { if (!v && this.lengthsP.get(key) === p) this.lengthsP.delete(key); });
@@ -5749,10 +5937,8 @@ class DemandClient {
   private lengthsP = new Map<string, Promise<TripLengths | null>>();
 
   /** One trip-lengths question at `at`, its answers added up (`version`: the view it is given for). */
-  private lengthsRun(city: CityId, day: DemandDay, version: number, at: Target): Promise<TripLengths | null> {
+  private lengthsRun(city: CityId, day: DemandDay, version: number, at: Target, bare: boolean): Promise<TripLengths | null> {
     return (async (): Promise<TripLengths | null> => {
-      // (T-2453: a zone open bare whose figures shown are of no solve, while a solve with it runs: that solve's)
-      const bare = this.isBare(city) && !at.solve?.cities.includes(city);
       const replies = bare
         ? await this.ask((id) => ({ kind: "tripLengths", id, version: 0, bare: true }), [this.auxAt], [], city)
         : byMask(await this.ask((id) => ({ kind: "tripLengths", id, version: at.version }), undefined, [], city, at));
@@ -5822,6 +6008,12 @@ class DemandClient {
     const s = this.cur;
     return !!s && version < s.version && !!s.solving?.has(id);
   }
+  /** Zone `id`'s trips with other places come from the last answer (`lastReg`, `lastAir`; none for a zone not asked
+   * about before): `gone`, or (T-4501) a zone open in every worker answered from its bare copy, which the next solve
+   * covers: the workers' answer is of the network before the line that reached it, and waits behind their pass */
+  private lastLegs(id: CityId, version: number): boolean {
+    return this.gone(id, version) || (this.isBare(id) && this.fetching.has(id));
+  }
 
   /** T-2508: which solve `cellModes` reads a zone's legs from: the focus pool's (and whether settled), a
    * cluster's final (T-392), or the view's. The bubbles are asked again when it changes, also while the
@@ -5847,7 +6039,9 @@ class DemandClient {
     // T-392: a zone shown from a cluster solved ahead of its solve's final is asked about there
     const src = f ? f.s.version : this.cityVersion.get(other ?? activeCity.peek());
     const at = f ? shownTarget(f.s.version, f.round, version) : src !== undefined ? shownTarget(src, ROUNDS, version) : shownTarget(version, round);
-    if (everydayToo && other === undefined && this.modesP?.version === version && this.modesP.round === round && this.modesP.day === day && this.modesP.src === src) return this.modesP.p;
+    // (T-4501: and by whether the zone's bare copy answers, which can open while the first ask waits on a busy worker)
+    const bare = this.isBare(other ?? activeCity.peek());
+    if (everydayToo && other === undefined && this.modesP?.version === version && this.modesP.round === round && this.modesP.day === day && this.modesP.src === src && this.modesP.bare === bare) return this.modesP.p;
     // T-328: the cached result's bubbles, when it kept this zone's for this day
     const kept = this.cachedModes;
     if (version === CACHE_VERSION && everydayToo && other === undefined && day === (kept?.day ?? 0) && kept?.city === activeCity.peek()) {
@@ -5856,7 +6050,7 @@ class DemandClient {
     const p = (async (): Promise<CellModes | null> => {
       const city = other ?? activeCity.peek();
       const tg = other === undefined ? this.liveAt(at) : at;
-      if (this.isBare(city)) return this.bareModes(city, everydayToo, version, round, day, other, at.version, tg);
+      if (bare) return this.bareModes(city, everydayToo, version, round, day, other, at.version, tg);
       let mask = 0;
       let sums: Float32Array | null = null;
       let extra: Float32Array | null = null;
@@ -5896,7 +6090,7 @@ class DemandClient {
       return cellModesOf(version, day, r.modes);
     })();
     if (!everydayToo || other !== undefined) return p; // cached by purposeModes, or a nearby zone's
-    this.modesP = { version, round, day, src, p };
+    this.modesP = { version, round, day, src, bare, p };
     p.then((v) => {
       if (!v && this.modesP?.p === p) this.modesP = null; // not cached when it failed
     });
@@ -6447,8 +6641,9 @@ class DemandClient {
     if (!final && !s.showEstimates) {
       if (s.newZones) this.fillNewZones(s, round, res);
       // T-324: lines new or changed since the shown result have no figures; theirs come from the
-      // first estimate at once, every other figure waits for the final round as above
-      if (round === 0 && s === this.cur) this.publishNewLines(s, res);
+      // first estimate at once, every other figure waits for the final round as above (after an edit its rounds
+      // all come with its final: the zone in view's cluster's preview gives them, `publishCluster`)
+      if (round === 0 && s === this.cur && s.barrier !== false) this.publishNewLines(s, res);
       if (this.cacheShown()) this.retireFocus(); // (T-2533: a cached result's network solved again)
       return;
     }
@@ -6507,6 +6702,8 @@ class DemandClient {
       }
       this.progress();
       this.checkHold();
+      // T-4501: the bare copies this final made redundant close, and a zone drawn that it leaves out gets one
+      if (final) { this.bareForBubbles(); this.sweep(); }
     });
   }
 
@@ -6526,9 +6723,10 @@ class DemandClient {
       // a line given early figures by an earlier solve's estimate is still "new" against the base
       // (T-2793: a rough solve's figures are one zone's riders, only for a line that has no figures yet; a cluster's round
       // has only its own lines' (T-1533), so a line outside would read none; any other line with its shown figures carried
-      // onto its new stops keeps them until the final)
+      // onto its new stops keeps them until the final. T-4614: an estimate shown, a rough solve's above all, which an
+      // intercity line reads as near none, takes a whole solve's)
       const inRes = cluster ? new Set(Array.from(cluster, (k) => s.layout[k]?.id)) : null;
-      const fresh = s.layout.filter((l) => had.get(l.id) !== l.stops.join(",") && (!inRes || inRes.has(l.id)) && (!shown.lines.has(l.id) || (!s.rough && !lineLoadsFor(shown, l.id, "all", l.stops))));
+      const fresh = s.layout.filter((l) => had.get(l.id) !== l.stops.join(",") && (!inRes || inRes.has(l.id)) && (!shown.lines.has(l.id) || (!s.rough && (!!shown.lines.get(l.id)!.estimate || !lineLoadsFor(shown, l.id, "all", l.stops)))));
       if (!fresh.length) return;
       s.earlyAt = performance.now();
       s.earlyLines = fresh.map((l) => l.id);
@@ -6557,22 +6755,34 @@ class DemandClient {
     });
   }
 
-  /** T-2793: this solve's round for the zones with no figures shown: their views only. A round's riders per line are
-   * partial, and over a final result they would take every line's figures down with them. */
+  /** T-2793, T-4614: `s`'s early output takes the zones no solve shown covers (`solvedShown`: none at all, or a zone reached
+   * since, its bare copy's with no rail) before its final: a barrier's rounds, an edit's preview and steps */
+  private fillsNew(s: Solve): boolean {
+    return !s.showEstimates && (!!s.newZones || (s.barrier === false && !s.rough && !s.refresh));
+  }
+  /** T-2793: this solve's round for the zones no solve shown covers (`fillsNew`): their views only, never final (a star
+   * or an achievement waits for one). A round's riders per line are partial, and over a final result they would take
+   * every line's figures down with them. `res`: a whole result or a cluster's (T-392), whose own zones alone it fills. */
   private fillNewZones(s: Solve, round: number, res: Result[]) {
+    const ids = s.cities.filter((id) => res.every((r) => r.citySummary[id]));
+    // (T-4614: with the solve shown gone from the log, which zones it covered is not known)
+    if (!ids.length || !this.log.some((x) => x.version === demandView.peek()?.version)) return;
     this.inOrder(async () => {
+      if (s !== this.cur || !ids.some((id) => !this.solvedShown(id))) return;
       const ests = await this.daysOf(s, [], round, false, res, true);
       if (s !== this.cur) return;
+      // (a cluster's final, the focus pool's figures or a final covering it beat these, filled before or not)
+      const want = ids.filter((id) => !this.solvedShown(id));
       const filled = (s.filled ??= new Set());
       let any = false;
       const next = this.days.map((d, k) => {
         if (!d.view) return d;
         let cities = d.cities;
-        for (const id of s.cities) {
+        for (const id of want) {
           const v = ests[k]?.cities.get(id);
-          if (!v || (d.cities.has(id) && !filled.has(id))) continue;
+          if (!v) continue;
           if (cities === d.cities) cities = new Map(d.cities);
-          cities.set(id, { ...d.view, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay, trainShareByPeriod: v.trainShareByPeriod, split: v.split });
+          cities.set(id, { ...d.view, final: false, tripsPerDay: v.tripsPerDay, railTripsPerDay: v.railTripsPerDay, trainShareByPeriod: v.trainShareByPeriod, split: v.split });
           filled.add(id);
           any = true;
         }
@@ -6695,7 +6905,7 @@ class DemandClient {
    * The same for an edit's whole solve of the zone in view's cluster (`step`) where no local result was shown,
    * each period's final as it lands; the cluster's or the solve's final replaces them.
    */
-  private publishStep(s: Solve, e: { published: number; steps?: Step }, res: (Result | null)[], c: { cities: CityId[]; lines: Uint32Array; market: boolean; local?: boolean }) {
+  private publishStep(s: Solve, e: { published: number; steps?: Step; byRound?: (Result | null)[][] }, res: (Result | null)[], c: { cities: CityId[]; lines: Uint32Array; market: boolean; local?: boolean }) {
     if (s !== this.cur || s.barrier !== false || s.rough || s.refresh || e.published >= ROUNDS) return;
     const local = !!c.local, n = this.computeN;
     const off = () => (local ? s.wholeSent : s.localShownAt !== undefined);
@@ -6703,6 +6913,12 @@ class DemandClient {
     if (off() || (local && !Array.from({ length: n }, (_, k) => s.localPlans?.[k]).every((v) => v !== undefined && v > 0))) return;
     const got = res.find((r): r is Result => !!r);
     if (!got) return;
+    // T-4614: a whole solve's step gives the zones no solve shown covers their solved periods, the preview's for the rest
+    const pre = local ? undefined : e.byRound?.[0];
+    if (pre && this.fillsNew(s)) {
+      const mixed = res.map((r, q) => r ?? pre[q]);
+      if (mixed.every(Boolean)) this.fillNewZones(s, ROUNDS, mixed as Result[]);
+    }
     const solved = res.map(Boolean), full = res.map((r) => r ?? got);
     const st = (e.steps ??= { base: null, asked: [], shown: [] });
     st.asked.push(performance.now());
@@ -6743,7 +6959,8 @@ class DemandClient {
   private publishCluster(s: Solve, res: Result[], c: { cities: CityId[]; market: boolean; lines: Uint32Array; local?: boolean }, round: number) {
     if (s !== this.cur) return;
     const final = round >= ROUNDS;
-    if (!final && s.newZones) this.fillNewZones(s, round, res);
+    // (T-4614: after an edit, the zone in view's cluster's free-flow round, the only one before its final)
+    if (!final && this.fillsNew(s)) this.fillNewZones(s, round, res);
     // T-1533: after an edit, the zone in view's cluster's free-flow round gives new lines their figures
     if (round === 0 && !final && !s.showEstimates) return this.publishNewLines(s, res, c.lines);
     // T-1790: the zone in view's cluster solved ahead counts its own rounds
