@@ -995,6 +995,10 @@ export function setHome(place: string | null) {
 export function postAchievements(got: Record<string, Omit<import("./saveFile").Achieved, "at">>) {
   current?.post({ kind: "achieve", got });
 }
+/** Fork (dev): a subsidy move (game/subsidies.ts); the worker pays or fines and keeps the record in the save. */
+export function postSubsidy(m: Extract<ToClock, { kind: "subsidy" }>) {
+  current?.post(m);
+}
 /** Ask the clock worker an inspector question (T-031); null before the worker is there. */
 export function queryClock(q: Extract<ToClock, { kind: "query" }>["q"], soon = false): Promise<Float64Array | null> {
   return current ? current.query(q, soon) : Promise.resolve(null);

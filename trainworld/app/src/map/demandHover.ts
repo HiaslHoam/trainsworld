@@ -41,6 +41,22 @@ export function discAt(discs: Float32Array | null, p: Pointer, a: Anchor, scale 
   return i;
 }
 
+/** Fork (dev): every disc of a set under the pointer, `discAt`'s first, then the rest top to bottom (a disc drawn under
+ * MIN_PICK_PX counts within it): the layered dots a repeated click goes through. */
+export function discsAt(discs: Float32Array | null, p: Pointer, a: Anchor, scale = 1): number[] {
+  const top = discIn(discs, p, a, scale);
+  if (top < 0 || !discs) return [];
+  const [x, y] = toLocal(p.lng, p.lat, a);
+  const n = discs.length / DISC, minR = (p.lpx ?? 0) * MIN_PICK_PX, pad = (p.lpx ?? 0) * bubblePad.px;
+  const out = [top];
+  for (let i = n - 1; i >= 0; i--) {
+    if (i === top || !(discs[i * DISC + 2] > 0)) continue;
+    const dx = discs[i * DISC] - x, dy = discs[i * DISC + 1] - y, r = Math.max(discs[i * DISC + 2] * scale + pad, minR);
+    if (dx * dx + dy * dy <= r * r) out.push(i);
+  }
+  return out;
+}
+
 /** The disc a finder last found while `hoverAt` asked it: which one its answer is about (T-730). */
 let asking = false;
 let found: DiscHit | null = null;

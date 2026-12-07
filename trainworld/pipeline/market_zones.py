@@ -179,6 +179,8 @@ def airports_by_zone(reg, only=None):
 OPEN_AREA = {"AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV",
              "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "NO", "IS", "CH", "LI", "GB"}
 OPEN_AREA_BORDER = 0.5
+# fork change: country pairs with no border factor at all, as intercity.rs `NO_BORDER_PAIRS`
+NO_BORDER_PAIRS = {frozenset(("AT", "DE"))}
 
 
 def cell_excess(r5):
@@ -224,6 +226,7 @@ class Field:
         self.tb = up(r5.pop * inc ** RULE["eps"] * (np.maximum(r5.pop, 1) / RULE["u_ref_people"]) ** RULE["TH"])
         self.inc = [np.minimum(lv.gdp / self.y_us, 1) for lv in (r5, r4, r3)]
         self.open = np.array([c["iso2"] in OPEN_AREA for c in wf.countries])
+        self.countries_iso = wf.countries
         # T-3240: the pull's part of each cell's two weights, at full strength (attraction x (pull - 1)), for a
         # trip within its country (its country's gamma) and one across a border; a cell takes the excess of
         # the place whose outline holds its centre
@@ -255,7 +258,9 @@ class Field:
         c = np.concatenate([lv[l].country[ix] for l, ix, _ in parts])
         a, tb, inc = cat(self.a), cat(self.tb), cat(self.inc)
         general = RULE["border"] * inc_o ** RULE["border_eps"]
-        b = np.where(c == country, 1.0,
+        iso = [x["iso2"] for x in self.countries_iso]
+        nb = np.array([frozenset((i, iso[country])) in NO_BORDER_PAIRS for i in iso])
+        b = np.where((c == country) | nb[c], 1.0,
                      np.where(self.open[c] & self.open[country], max(OPEN_AREA_BORDER, general), general))
         if not self.off[country]:
             # T-3240: the destinations' pull, faded in over its window (intercity.rs `Rule::pull_on`)

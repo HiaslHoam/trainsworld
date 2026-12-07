@@ -112,6 +112,14 @@ pub struct Params {
     pub road_town_kmh: f32,
     pub road_dens50: f32,
     pub road_far_kmh: f32,
+    /// Fork (dev, 2026-12): rush-hour traffic. A dense place's street and main-road minutes a km are this much longer at the
+    /// worst of the peak: `1 + peak_slow x (peak_slow_max - 1) x dens / (dens + peak_slow_dens50)`, `dens` the place's commuters
+    /// per km² of land (`place_min_per_km`). `peak_slow` is the period's share of that worst (`api::PEAK_SLOW`, 0 here and for
+    /// the everyday layer, which has no period); `peak_slow_max` 1 turns it off. Munich: 20-22 minutes Untermenzing to
+    /// Bogenhausen free, 45-60 at rush hour (the reporter); a fit to that and to published congestion indices is open.
+    pub peak_slow: f32,
+    pub peak_slow_max: f32,
+    pub peak_slow_dens50: f32,
     pub w_drive: f32,
     /// Parking at a destination (T-380, `park_parts`): `park_min` to park for every driver; a
     /// paid space `park_paid_min` x ln(d / `park_paid_d0`) more, capped at `park_paid_cap_min`,
@@ -353,6 +361,9 @@ impl Default for Params {
             road_town_kmh: streets::CAR_TOWN_KMH as f32,
             road_dens50: streets::CAR_DENS50 as f32,
             road_far_kmh: streets::CAR_FAR_KMH as f32,
+            peak_slow: 0.0,
+            peak_slow_max: 2.0,
+            peak_slow_dens50: 3000.0,
             w_drive: 1.33,
             park_min: 7.0,
             // T-380: within about half of real prices from Croydon to Midtown (notes/T-380.md)
@@ -498,6 +509,9 @@ impl Params {
             "road_town_kmh" => self.road_town_kmh = v,
             "road_dens50" => self.road_dens50 = v,
             "road_far_kmh" => self.road_far_kmh = v,
+            "peak_slow" => self.peak_slow = v,
+            "peak_slow_max" => self.peak_slow_max = v,
+            "peak_slow_dens50" => self.peak_slow_dens50 = v,
             "left_behind" => self.left_behind = v != 0.0,
             "p_ride" => self.p_ride = v,
             "ride_drive_f" => self.ride_drive_f = v,
@@ -602,7 +616,8 @@ impl Params {
     pub fn place_min_per_km(&self, dens: f32) -> (f32, f32) {
         let f = 1.0 / (1.0 + dens / self.road_dens50.max(1e-6));
         let c = self.road_city_kmh;
-        (60.0 / (c + (self.road_town_kmh - c) * f), 60.0 / (c + (self.road_far_kmh - c) * f))
+        let jam = 1.0 + self.peak_slow * (self.peak_slow_max - 1.0) * dens / (dens + self.peak_slow_dens50).max(1e-6);
+        (jam * 60.0 / (c + (self.road_town_kmh - c) * f), jam * 60.0 / (c + (self.road_far_kmh - c) * f))
     }
     /// Real minutes to drive `d_m` metres (straight line) between places a and b
     /// (`place_min_per_km` of each): the first and last `road_local_km` of road (at most half
@@ -754,7 +769,7 @@ impl Params {
     }
     /// The everyday layer's parameters: its rail and walking constants on top (T-509, T-558).
     pub fn everyday(&self) -> Params {
-        Params { asc_rail: self.asc_rail + self.everyday_asc_rail, ..self.clone() }
+        Params { asc_rail: self.asc_rail + self.everyday_asc_rail, peak_slow: 0.0, ..self.clone() }
     }
     /// With a car, rail's share of all trips among rail, walking and the car, for drivers parking
     /// free (the car costing `road`) and those paying `paid` more for a space, mixed by the share

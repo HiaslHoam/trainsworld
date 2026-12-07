@@ -32,7 +32,7 @@ import { activeCity, cityById, CITIES, type City } from "../game/cities";
 import { shownRealms, zoneShown } from "../game/realms";
 import { groundScale, lngLatToPack, packToLngLat } from "../game/coords";
 import { openFarTrip, tripOpenedFrom } from "../game/trip";
-import { cityDemandViews, demandView, intercityDemand, INTERCITY_PLACES, intercitySelection, rowsLanded, rowsOf, type IntercitySelection, type PlaceFlows } from "../game/demand";
+import { cityCells, cityDemandViews, demandView, intercityDemand, INTERCITY_PLACES, intercitySelection, rowsLanded, rowsOf, type IntercitySelection, type PlaceFlows } from "../game/demand";
 import { builtCities } from "../game/worldTotals";
 import { marketPairs, Z, zoneOf, zoneRowOf, type MarketPairs } from "../game/corridorFigures";
 import { count } from "../game/format";
@@ -46,7 +46,7 @@ import { DISC, RES_AREA_M2 } from "../workers/commutersProtocol";
 import { anchorVersion } from "./anchorVersion";
 import { localModes, modeBar, purposeLines } from "./modeBar";
 import { zoneTransit } from "../game/transitModes";
-import { addFinder, discAt, pointerAt } from "./demandHover";
+import { addFinder, discAt, discsAt, pointerAt } from "./demandHover";
 import { BUBBLE_BASE, bubbleLevel, LINE, splitEdge, type DemandOverlay } from "./demandOverlay";
 import { labelFont, type LabelFont } from "./labelLayout";
 import { anchor, kAtLat, pxPerUnitAt, toLocal, toLngLat, type Anchor } from "./geo";
@@ -612,25 +612,74 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
 
   /** A click with the select tool on a city bubble: that city selected (the selected one's own
    * bubble keeps the selection); undefined when no city bubble is there. */
+  // Fork (dev): clicking again at the same spot goes on through the dots layered there. The first click picks the top
+  // one as before; each repeat (while its result is still the selection) takes the next, the zones first and then the
+  // places they are in as wholes (a zone of Munich, then Munich), so a town's trips to a city's centre need no
+  // click on a random zone of it.
+  let cycle: { x: number; y: number; k: number; result: Selection; picks: (() => Selection | null)[] } | null = null;
+  const CYCLE_PX = 6;
+  /** whether a click at (px, py) would go on through the layered dots */
+  const cycling = (px: number, py: number) => !!cycle && selection.peek() === cycle.result && Math.hypot(px - cycle.x, py - cycle.y) <= CYCLE_PX;
+  const cycled = (px: number, py: number): Selection | undefined => {
+    if (!cycle || !cycling(px, py)) return undefined;
+    for (let t = 1; t < cycle.picks.length; t++) {
+      const k = (cycle.k + t) % cycle.picks.length, s = cycle.picks[k]();
+      if (s) {
+        cycle = { ...cycle, k, result: s };
+        return s;
+      }
+    }
+    return undefined;
+  };
+  const startCycle = (px: number, py: number, picks: (() => Selection | null)[]): Selection | undefined => {
+    for (let k = 0; k < picks.length; k++) {
+      const s = picks[k]();
+      if (!s) continue;
+      cycle = picks.length > 1 ? { x: px, y: py, k, result: s, picks } : null;
+      return s;
+    }
+    return undefined;
+  };
+  cyclingAt = cycling;
   const click = (px: number, py: number): Selection | undefined => {
+    const again = cycled(px, py);
+    if (again) return again;
+    cycle = null;
     const sel = selection.peek();
     // T-866: with a bubble selection, a far place or 6 km zone opens the trip explorer between them
     if (marks?.far && sel?.kind === "commuters" && nearPointOf) {
-      const i = discAt(marks.discs, pointerAt(map, px, py), marks.anchor, view.bubbleSize);
-      const f = i >= 0 ? marks.far[i] : undefined;
-      if (!f) return undefined;
-      const one = oneWay(sel, [f]);
-      const near = nearPointOf(one);
-      if (!near) return undefined;
-      return openFarTrip(one, sel, near, f.at, { place: f.place, gid: f.gid });
+      const at = discsAt(marks.discs, pointerAt(map, px, py), marks.anchor, view.bubbleSize);
+      const fars = at.map((i) => marks!.far![i]).filter(Boolean);
+      if (!fars.length) return undefined;
+      const open = (f: { place: number; gid: number; at: [number, number] }) => () => {
+        const one = oneWay(sel, [f]);
+        const near = nearPointOf!(one);
+        return near ? openFarTrip(one, sel, near, f.at, { place: f.place, gid: f.gid }) : null;
+      };
+      const picks = fars.map(open);
+      // the places those zones are in, as wholes (a zone's `at` is the zone's; the place's is its centre)
+      const seen = new Set<number>();
+      for (const f of fars) {
+        const city = CITIES.find((c) => c.place === f.place);
+        if (f.gid < 0 || !city || seen.has(f.place)) continue;
+        seen.add(f.place);
+        const p = lngLatToPack(city.center[0], city.center[1]);
+        picks.push(open({ place: f.place, gid: -1, at: [p.x, p.y] }));
+      }
+      return startCycle(px, py, picks);
     }
     if (!marks?.cities) return undefined;
-    const i = discAt(marks.discs, pointerAt(map, px, py), marks.anchor, view.bubbleSize);
-    if (i < 0) return undefined;
-    if (sel?.kind === "city" && sel.city === marks.cities[i]) return sel;
-    // T-885: with a city selected, another city's bubble opens the trip explorer between the two
-    if (sel?.kind === "city") return placeTrip(sel, [cityById(marks.cities[i]).place]) ?? sel;
-    return { kind: "city", city: marks.cities[i] };
+    const at = discsAt(marks.discs, pointerAt(map, px, py), marks.anchor, view.bubbleSize);
+    if (!at.length) return undefined;
+    const cities = at.map((i) => marks!.cities![i]);
+    if (sel?.kind === "city") {
+      if (cities.length === 1 && sel.city === cities[0]) return sel;
+      // T-885: with a city selected, another city's bubble opens the trip explorer between the two
+      const others = cities.filter((c) => c !== sel.city);
+      if (!others.length) return sel;
+      return startCycle(px, py, others.map((c) => () => placeTrip(sel, [cityById(c).place])));
+    }
+    return startCycle(px, py, cities.map((c) => () => ({ kind: "city", city: c }) as Selection));
   };
   /** T-885: the market's trips between a selected city and other places, as one far end. */
   const placeTrip = (sel: Extract<Selection, { kind: "city" }>, places: number[]): Selection | null => {
@@ -644,7 +693,32 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     };
     const trip: Selection = { kind: "trip", from: centre(own.place), to: centre(fars[0].place), far: fars[0], near: { place: own.place, gid: -1 } };
     tripOpenedFrom.value = { trip, from: sel, places: { end: "home", near: new Uint32Array(0), far: new Uint32Array(0), ...(fars.length > 1 ? { fars } : {}) } };
+    townSwap.value = null;
+    if (fars.length === 1) void townZone(sel, trip, fars[0].place);
     return trip;
+  };
+  // Fork (dev): a region pack (Mostviertel-Eisenwurzen, named after Amstetten) spans 150 km, so its whole is not its town:
+  // once the selected city's trips to its zones are known, the 6 km zone nearest the place's centre is offered
+  // beside the whole region (`townSwap`; the trip panel's button, `swapTown`). The view itself is not moved.
+  const townZone = async (sel: Extract<Selection, { kind: "city" }>, trip: Selection, place: number) => {
+    const c = CITIES.find((x) => x.place === place && x.kind === "zone");
+    if (!c?.box || c.box[2] - c.box[0] <= 0.8 || trip?.kind !== "trip") return;
+    try {
+      const cells = await cityCells(sel.city);
+      if (!cells || selection.peek() !== trip) return;
+      const ic = await intercitySelection("home", Uint32Array.from({ length: cells.n }, (_, i) => i), () => selection.peek() === trip);
+      if (!ic || selection.peek() !== trip) return;
+      const at = lngLatToPack(c.center[0], c.center[1]);
+      const d = (z: { x: number; y: number }) => Math.hypot(z.x - at.x, z.y - at.y);
+      const z = ic.starts.zones.filter((q) => q.place === place && q.all > 0).sort((p, q) => d(p) - d(q))[0];
+      if (!z || d(z) > 15000) return;
+      const zoneTrip: Selection = { ...trip, to: [z.x, z.y], far: { place, gid: z.gid } };
+      const was = tripOpenedFrom.peek();
+      if (!was || was.trip !== trip) return;
+      townSwap.value = { whole: was, zone: { trip: zoneTrip, from: sel, places: was.places } };
+    } catch {
+      // the whole region stays
+    }
   };
   /** T-881, T-885: the inter-region bubbles whose centres are in a box (screen px): a bubble
    * selection's far places or 6 km zones, or the city view's other cities, biggest first. */
@@ -681,8 +755,28 @@ export function startIntercityView(view: DemandOverlay, map: MlMap) {
     const p = current?.parts;
     return { ...sel, end: p && n(p.work) > n(p.home) ? "work" : "home" };
   };
-  return { click };
+  return { click, cycled };
 }
+
+/** Whether a click there would go on through layered dots (set by `startIntercityView`). */
+/** Fork (dev): a trip to a region pack's whole, and the same to the town's zone, when both are known. */
+type Opened = NonNullable<typeof tripOpenedFrom.value>;
+export const townSwap = signal<{ whole: Opened; zone: Opened } | null>(null);
+/** Whether the trip shown is the town's zone (else the whole region), once `townSwap` has both. */
+export const townShown = (): "zone" | "whole" | null => {
+  const s = townSwap.value, cur = selection.value;
+  return !s ? null : cur === s.zone.trip ? "zone" : cur === s.whole.trip ? "whole" : null;
+};
+/** Go from the whole region to the town's zone, or back. */
+export function swapTown() {
+  const s = townSwap.peek();
+  if (!s) return;
+  const o = selection.peek() === s.zone.trip ? s.whole : s.zone;
+  tripOpenedFrom.value = o;
+  selection.value = o.trip;
+}
+
+export let cyclingAt: (px: number, py: number) => boolean = () => false;
 
 /** T-881, T-885: a Shift box's inter-region bubbles (screen px) as a trip, from the commuter
  * view's gesture; null when the box holds none. Set by `startIntercityView`. */

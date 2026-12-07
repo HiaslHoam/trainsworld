@@ -111,7 +111,7 @@ impl TripPrep {
     fn factors(&self, m: &Market, i: usize, j: usize) -> (f64, f64, f64, f64) {
         let (p, q) = (&m.places[i], &m.places[j]);
         let same = p.country == q.country;
-        let b = if same {
+        let b = if same || no_border(&m.countries[p.country as usize], &m.countries[q.country as usize]) {
             1.
         } else if self.open_area[p.country as usize] && self.open_area[q.country as usize] {
             OPEN_AREA_BORDER.max(self.general[i])

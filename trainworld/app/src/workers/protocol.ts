@@ -13,7 +13,7 @@ import type { FrameSpec } from "../game/frame";
 import type { LineShape } from "../game/lineShape";
 import type { Loan } from "../game/loan";
 import type { FareArea } from "../game/fareCurve";
-import type { Achieved, DayLedger, GameMode, GuideSave, HourLedger, NewGameSpec, PendingLoad, SaveSlot, SlotBackup } from "./saveFile";
+import type { Achieved, SubsidyRec, DayLedger, GameMode, GuideSave, HourLedger, NewGameSpec, PendingLoad, SaveSlot, SlotBackup } from "./saveFile";
 import type { NetworkBuffers } from "../map/network";
 import type { CloudContext } from "./cloud";
 import type { DiagramGraph } from "../diagram/graph";
@@ -397,6 +397,11 @@ export type ToClock =
   /** T-2124: achievement steps met (game/achievements.ts keys), each kept from the first time at the
    * game second it lands; the first of an older save marks its achievements worked out */
   | { kind: "achieve"; got: Record<string, Omit<Achieved, "at">> }
+  /** Fork (dev): a subsidy move from the page (game/subsidies.ts): take it (grant paid now), turn it down, its connection built,
+   * its deadline missed (fine taken), or a day's per-boarding bonus (`amount` US$ millions, once per `day`) */
+  | { kind: "subsidy"; op: "accept"; id: string; day: number; grant: number; fine: number; deadline: number }
+  | { kind: "subsidy"; op: "decline" | "done" | "fail"; id: string; day: number }
+  | { kind: "subsidy"; op: "pay"; id: string; day: number; amount: number }
   /** T-706: notes chosen for lines that had none; kept from the first time */
   | { kind: "lineNotes"; notes: Record<string, [number, string]> }
   /** T-531: how edit `seq`'s charge divides between regions */
@@ -576,6 +581,8 @@ export interface MoneyState {
   goals: Record<string, Record<string, number>>;
   /** T-2124: the achievement steps earned; absent until an older save's have been worked out */
   achievements?: Record<string, Achieved>;
+  /** Fork (dev): the subsidies taken, failed or declined, by catalogue id */
+  subsidies?: Record<string, SubsidyRec>;
   /** T-706: each line's station note and the city it was chosen in (see `SaveHeader.notes`) */
   notes: Record<string, [number, string]>;
   /** T-1822: the Getting started card's progress; absent where the game has no card */

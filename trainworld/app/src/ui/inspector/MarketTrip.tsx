@@ -22,6 +22,7 @@ import { shownDayPhrase } from "../../game/ui";
 import { linesById, stationNames, world } from "../../game/world";
 import { lowerWord, t as tr, tRich, tSeries } from "../../i18n";
 import { shownPeriod } from "../../map/tripView";
+import { swapTown, townShown } from "../../map/intercityView";
 import { SegBar } from "../widgets";
 import { transitParts, tripTransit } from "../../game/transitModes";
 import { legRows, PeriodRows, routeRow, StationLink } from "./RouteParts";
@@ -80,7 +81,13 @@ function trainEquation(t: MarketPeriod, r: TripRoute, sc: number, w: number): st
       ...(x.unit === "usd" ? { usd: true } : {}),
     };
   });
-  return `${equation(terms)}\n${tr("marketTrip.routeOwn")}`;
+  // fork (dev): the row shows the model's mean over all trips between the ends; these terms are the main route's alone.
+  // Where the two differ, say so (they were off by up to 80% over a big region, with nothing saying why)
+  const own = terms.reduce((n, x) => n + x.perceived, 0);
+  const gap = Number.isFinite(t.railPerceived) && Math.abs(own - t.railPerceived) > 0.1 * Math.max(own, t.railPerceived)
+    ? `\n${tr("marketTrip.gapNote", { shown: minText(t.railPerceived), own: minText(own) })}`
+    : "";
+  return `${equation(terms)}\n${tr("marketTrip.routeOwn")}${gap}`;
 }
 
 /** By car: the drive, its running costs, parking, any crossing, and the effective time. `parts`
@@ -279,7 +286,10 @@ export function marketFarName(m: MarketShown): string {
 /** A market place or one of its 6 km zones, as the panel names it. */
 export function marketEndName(e: MarketEnd): string {
   const place = intercityPlaceName(e.place);
-  return e.gid >= 0 ? tr("marketTrip.partOf", { place }) : place;
+  if (e.gid >= 0) return tr("marketTrip.partOf", { place });
+  // fork (dev): a region pack (Mostviertel-Eisenwurzen, named after Amstetten) covers 150 km: its whole is not the town
+  const b = CITIES.find((c) => c.place === e.place && c.kind === "zone")?.box;
+  return b && b[2] - b[0] > 0.8 ? tr("marketTrip.wholeRegion", { place }) : place;
 }
 
 /** A market route's real minutes station to station: waits, rides and walks between stations. */
@@ -455,8 +465,15 @@ export function MarketTrip({ m }: { m: MarketShown }) {
   const tripsDay = tr("tripInspector.tripsDay", { trips, day });
   // i18n-ignore: term ids
   const stationTerms = ([["wait", tm?.wait ?? 0], ["ride", tm?.ride ?? 0], ["walk between stations", tm?.xfer ?? 0]] as [string, number][]).filter(([, v]) => v > 0).map(([l, v]) => `${termLabel(l)} ${num1(v)}`).join(" + ");
+  const town = townShown();
   return (
     <>
+      {town && (
+        <p class="small">
+          <button type="button" onClick={swapTown}>{tr(town === "whole" ? "marketTrip.showTown" : "marketTrip.showRegion")}</button>
+          <span class="muted"> {tr(town === "whole" ? "marketTrip.nowRegion" : "marketTrip.nowTown")}</span>
+        </p>
+      )}
       {closed ? known && (
         <p class="muted small" data-tip={tr("marketTrip.straightCenters")}>{tr("tripText.apart", { distance: roughDistance(1000 * t.km) })}</p>
       ) : (

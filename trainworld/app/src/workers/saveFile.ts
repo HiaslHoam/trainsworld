@@ -172,6 +172,8 @@ export interface SaveHeader {
   /** T-2124: the achievement steps earned, by key (game/achievements.ts); absent in older saves,
    * which work theirs out quietly on load */
   achievements?: Record<string, Achieved>;
+  /** Fork (dev): the government subsidies taken, failed or declined, by catalogue id (game/subsidies.ts); absent: none */
+  subsidies?: Record<string, SubsidyRec>;
   /** T-2395: where the game opens, a zone id or `WORLD_HOME`; absent: as `startOpenFit` picks */
   home?: string;
   /** T-3115: the Community share this game is a copy of (game/sharedSave.ts); a copy plays as normal but its
@@ -190,6 +192,11 @@ export const WORLD_HOME = "world";
  * were, so a later rename leaves them. */
 export interface Achieved { at: number; of?: string; v?: number; in?: string[] }
 
+/** Fork (dev): one subsidy's record. `at`, `deadline` and `doneDay`/`paidDay` are game days (the ledger's day numbers); grant, fine
+ * and paid in US$ millions. `active`: taken, the build is owed; `done`: connected, the per-boarding bonus runs; `failed`: the
+ * deadline passed (the fine was taken); `declined`: turned down. */
+export interface SubsidyRec { status: "active" | "done" | "failed" | "declined"; at: number; grant: number; fine: number; deadline: number; doneDay?: number; paidDay?: number; paid?: number }
+
 /** T-1822: `done` is a bit per ticked step (`GUIDE_BITS` in game/guide.ts); `hidden`: closed with the
  * x, brought back in Settings; `closed`: finished and dismissed with Done; `card`: the second card is
  * up (T-2123); `zoom`: the game started on the world map, so the first card begins with a zoom step. */
@@ -199,7 +206,7 @@ export interface GuideSave { done: number; hidden?: true; closed?: true; card?: 
 const HEADER_FIELDS: Record<keyof SaveHeader, true> = {
   game: true, format: true, city: true, region: true, cities: true, clock: true, cash: true, loan: true, loanPay: true, loanDays: true, fleet: true, fleetFast: true,
   fleetBus: true, fleetFerry: true, fleetFerrySmall: true, fleetFerryLarge: true, fleetTram: true, fares: true, ledger: true, hours: true, regions: true, lineDays: true, stars: true, goals: true, notes: true, shapes: true, hidden: true, schematic: true, mode: true, start: true,
-  dayShift: true, opened: true, demandFine: true, demandBuilt: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, guide: true, achievements: true, home: true, copy: true, modded: true,
+  dayShift: true, opened: true, demandFine: true, demandBuilt: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, guide: true, achievements: true, subsidies: true, home: true, copy: true, modded: true,
 };
 /** T-3115: the header fields, for checking a stranger's save (game/sharedSave.ts) */
 export const SAVE_HEADER_FIELDS: ReadonlySet<string> = new Set(Object.keys(HEADER_FIELDS));

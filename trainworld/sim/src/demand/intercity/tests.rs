@@ -792,6 +792,9 @@ fn open_border_area_takes_its_own_factor() {
     let general = (0.26 * 0.6f64.powf(1.503), 0.26);
     assert_eq!(b("FR", "GB"), (OPEN_AREA_BORDER, OPEN_AREA_BORDER, 1.));
     assert_eq!(b("CH", "DE"), (OPEN_AREA_BORDER, OPEN_AREA_BORDER, 1.));
+    // fork change: Germany - Austria takes no border factor at all
+    assert_eq!(b("AT", "DE"), (1., 1., 1.));
+    assert_eq!(b("DE", "AT"), (1., 1., 1.));
     for (aa, bb) in [("US", "GB"), ("MA", "FR"), ("FR", "TR")] {
         let (x, y, z) = b(aa, bb);
         assert!((x - general.0).abs() < 1e-12 && (y - general.1).abs() < 1e-12 && z == 1., "{aa}-{bb}: {x} {y}");

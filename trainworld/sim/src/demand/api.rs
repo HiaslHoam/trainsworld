@@ -35,6 +35,9 @@ pub const TO_WORK: [f32; PERIODS] = [0.70, 0.12, 0.06, 0.04, 0.08];
 pub const TO_HOME: [f32; PERIODS] = [0.02, 0.18, 0.58, 0.16, 0.06];
 /// Busiest hour of a period against its mean hour (crowding is judged at the busiest hour).
 pub const PEAK_HOUR_FACTOR: [f32; PERIODS] = crate::track::params::PEAK_HOUR_FACTOR;
+/// Fork (dev): each period's share of the rush-hour slowdown of dense roads (`Params::peak_slow`): the morning and evening peaks in
+/// full, a third of it at midday and a tenth in the evening, none at night.
+pub const PEAK_SLOW: [f32; PERIODS] = [1.0, 0.3, 1.0, 0.1, 0.0];
 /// A 20 m car (T-2186, notes/T-2147.md): its seats; its rated load, 100%, which crowding is
 /// counted against (a New York car at its planning guideline, Japan's 定員); and its crush load,
 /// 150% of rated, the most it takes (the queue, the wait for room, the boarding account). A bus
@@ -935,6 +938,7 @@ impl DemandApi {
         let (h0, h1) = PERIOD_HOURS[q];
         Params {
             period: q,
+            peak_slow: PEAK_SLOW[q],
             period_share: TO_WORK[q] + TO_HOME[q],
             period_hours: (h1 - h0) as f32,
             peak_hour_factor: PEAK_HOUR_FACTOR[q],

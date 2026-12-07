@@ -23,6 +23,7 @@ import { Money } from "./MoneyText";
 import { START_CASH } from "../workers/saveFile";
 import { advancedFares, FareButtons, FareGraph, FareNodeRows, farePreview } from "./FareGraph";
 import { MoneyHistory } from "./MoneyHistory";
+import { acceptSubsidy, BONUS_DAYS, BONUS_USD, DEADLINE_DAYS, declineSubsidy, subsidyDay, subsidyOffers, subsidyRecords } from "../game/subsidies";
 import { ScopeToggle } from "./listParts";
 import { t, tCountry, tNumber } from "../i18n";
 
@@ -463,6 +464,35 @@ export function MoneyTab() {
         <Row label={t("moneyTab.built")}><Money dollars={w.money.builtValue} /></Row>
       </ul>
       {m.mode !== "sandbox" && <LoanRows loan={m.loan} ledger={m.ledger} />}
+      {m.mode !== "sandbox" && <SubsidyRows />}
+    </>
+  );
+}
+
+/** Fork (dev): government subsidies (game/subsidies.ts): the offers to take or turn down, and the ones taken. */
+function SubsidyRows() {
+  const offers = subsidyOffers.value, recs = subsidyRecords.value, day = subsidyDay.value ?? 0;
+  if (!offers.length && !recs.length) return null;
+  return (
+    <>
+      <div class="h">{t("moneyTab.subsidies")}</div>
+      <ul class="rows">
+        {offers.map((o) => (
+          <Row label={<span data-tip={t("moneyTab.subsidyOfferTip", { place: o.def.name, hub: o.def.hubName, km: String(o.def.placeKm), grant: money(o.grant * 1e6), gap: String(Math.round(o.gapKm)), fine: money(o.fine * 1e6), deadline: DEADLINE_DAYS, bonus: price(BONUS_USD), years: Math.round(BONUS_DAYS / 365) })}>{o.def.name}</span>}>
+            <span class="group">
+              <button class="btn text" data-tip={t("moneyTab.subsidyTake", { grant: money(o.grant * 1e6), fine: money(o.fine * 1e6), days: DEADLINE_DAYS })} onClick={() => acceptSubsidy(o)}>{moneyCash(o.grant * 1e6)}</button>
+              <button class="btn text" onClick={() => declineSubsidy(o)}>{t("moneyTab.subsidyDecline")}</button>
+            </span>
+          </Row>
+        ))}
+        {recs.map(({ def, rec }) => (
+          <Row label={<span data-tip={rec.status === "done" ? t("moneyTab.subsidyDoneTip", { bonus: price(BONUS_USD), days: BONUS_DAYS, paid: money((rec.paid ?? 0) * 1e6) }) : undefined}>{def.name}</span>}>
+            {rec.status === "active" ? t("moneyTab.subsidyDaysLeft", { days: Math.max(0, Math.ceil(rec.deadline - day)) })
+              : rec.status === "done" ? <Money dollars={(rec.paid ?? 0) * 1e6} />
+              : t("moneyTab.subsidyFined", { fine: money(rec.fine * 1e6) })}
+          </Row>
+        ))}
+      </ul>
     </>
   );
 }

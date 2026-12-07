@@ -2,7 +2,7 @@
 //! Coarse destination gravity is integrated by deterministic stratified cell samples. Endpoint
 //! distances, the 150 m exclusion, walking and regional overlap use the actual sampled cells.
 use super::{
-    api::{fare_extra_usd, fare_x_usd, put_fares, scale_triples, DemandApi, PEAK_HOUR_FACTOR},
+    api::{fare_extra_usd, fare_x_usd, put_fares, scale_triples, DemandApi, PEAK_HOUR_FACTOR, PEAK_SLOW},
     clock::now_ms,
     days::{day_rate, everyday, load_factor, share_out, share_ret, SATURDAY, SUNDAY, WEEKDAY},
     kernel::*,
@@ -2306,6 +2306,8 @@ impl EverydayApi {
             period_share: 1.0,
             period_hours: (h1 - h0) as f32,
             peak_hour_factor: PEAK_HOUR_FACTOR[q],
+            // fork (dev): outings meet the rush-hour traffic of their period too (`Params::peak_slow`)
+            peak_slow: PEAK_SLOW[q],
             ..self.engine.base.everyday()
         };
         let net = DemandApi::period_net(svc, q);
@@ -2361,6 +2363,7 @@ impl EverydayApi {
             period_share: 1.0,
             period_hours: (h1 - h0) as f32,
             peak_hour_factor: PEAK_HOUR_FACTOR[to],
+            peak_slow: PEAK_SLOW[to],
             ..self.engine.base.everyday()
         };
         let net = DemandApi::period_net(svc, to);

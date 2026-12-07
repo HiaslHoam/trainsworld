@@ -195,6 +195,14 @@ speed 10% quicker, T-938). So a dense end slows only its
 own last 10 km: 3 km inside Manhattan takes about 12 minutes, Brooklyn to Midtown (10 km) about
 27, 25 km between suburbs about 25, and 60 km from a suburb into a 30,000/km² centre about 65.
 
+**Rush-hour traffic** (fork, dev, 2026-12; `Params::peak_slow`, `peak_slow_max`, `peak_slow_dens50`, `api::PEAK_SLOW`). The speeds above are free flow. In a period the
+streets' and main roads' minutes a km at a place are multiplied by `1 + s x (2 - 1) x d / (d + 3,000)`, `d` its commuters per km² of
+land and `s` the period's share: 1 in the two peaks, 0.3 at midday, 0.1 in the evening, 0 at night (so open country is barely touched
+and a dense end is up to twice as slow). The everyday layer's period solves take their period's share too; its no-rail baseline, one figure for the day, and the inter-city layer keep free flow. Munich Untermenzing to Bogenhausen
+(about 12 km, 8,000/km² at both ends): 25 minutes free, 43 at the peak. The reporter's own commute is 20-22 free and 45-60 at rush
+hour; the factor and the density half-point are judgement figures, not fitted to traffic data (check: TomTom/INRIX peak delay by city).
+Set `peak_slow_max` to 1 to switch it off.
+
 **Parking** (T-380, T-372; `Params::park_parts`). At the destination every driver pays `park_min`, 7
 perceived minutes (T-636, T-637; the base of every car trip, with the ownership cost below), to park and any congestion charge there; a paid space costs `15 x ln(d / 3,000)` more per
 one-way trip, capped at 50, with `d` the jobs per km² of land in the destination's 2 km zone (none

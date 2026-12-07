@@ -2401,6 +2401,29 @@ fn long_drive_slow_only_near_its_ends() {
     assert!((p.drive_min(15_000.0, suburb, city) - short).abs() < 1e-3);
 }
 
+/// Fork (dev): rush hour slows a dense place's roads and leaves open country alone; the everyday layer and off-peak
+/// periods keep the free-flow speeds. A Munich-like commute (Untermenzing to Bogenhausen, about 12 km straight, both ends
+/// dense): about 20-25 minutes free, markedly longer at the peak.
+#[test]
+fn rush_hour_slows_dense_roads_only() {
+    let free = Params::default();
+    let peak = Params { peak_slow: 1.0, ..Params::default() };
+    for dens in [100.0, 400.0] {
+        let (a, b) = (free.place_min_per_km(dens), peak.place_min_per_km(dens));
+        assert!(b.0 / a.0 < 1.15 && b.1 / a.1 < 1.15, "open country at {dens}/km2: {a:?} vs {b:?}");
+    }
+    let munich = 8_000.0;
+    let (f, g) = (free.drive_min(12_000.0, free.place_min_per_km(munich), free.place_min_per_km(munich)), peak.drive_min(12_000.0, peak.place_min_per_km(munich), peak.place_min_per_km(munich)));
+    println!("Untermenzing-Bogenhausen: free {f:.1} min, peak {g:.1} min, x{:.2}", g / f);
+    assert!((17.0..28.0).contains(&f), "free flow {f}");
+    assert!((1.4..2.3).contains(&(g / f)), "peak/free {}", g / f);
+    // the everyday layer has no period: it keeps the free-flow figures
+    assert_eq!(peak.everyday().place_min_per_km(munich), free.place_min_per_km(munich));
+    // switched off with peak_slow_max 1
+    let off = Params { peak_slow: 1.0, peak_slow_max: 1.0, ..Params::default() };
+    assert_eq!(off.place_min_per_km(munich), free.place_min_per_km(munich));
+}
+
 #[test]
 fn fast_ln_is_close() {
     let mut x = 1e-30f32;

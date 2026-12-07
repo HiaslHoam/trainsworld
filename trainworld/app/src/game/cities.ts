@@ -5,6 +5,7 @@
 //
 // Every conversion goes through longitude and latitude, so a pack keeps its own local origin and
 // the world frame can be either of the two frames (game/frame.ts).
+import { applyMarketBoost } from "./marketFork";
 import { signal } from "@preact/signals";
 import registryJson from "./registry.json";
 import { M_PER_DEG, makeFrame, type Frame, type FrameSpec } from "./frame";
@@ -51,7 +52,7 @@ export const MARKET_FRAME = makeFrame({ ...REGISTRY.market.frame, kind: "equirec
 /** T-377: the world market's frame, rule, places and every registered zone's row in registry order,
  * as `MarketPacks` reads it; `rowsText` is market-rows.json ({zone id: row}, T-776). */
 export function marketWorld(rowsText: string): string {
-  const rows = JSON.parse(rowsText) as Record<CityId, { country?: string } | undefined>;
+  const rows = applyMarketBoost(JSON.parse(rowsText) as Record<CityId, { country?: string; place?: number; a?: number; ta?: number; near?: [number, number][] } | undefined>, REGISTRY.market.places);
   // T-1277: a plane's fare weighs the departing country's minutes a dollar; T-1431: its people's
   // income groups weigh every mode's money at that times their factor
   const eps = (REGISTRY.market.rule as { eps: number }).eps;

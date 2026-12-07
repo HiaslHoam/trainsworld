@@ -141,6 +141,7 @@ import { warmWorkerFiles, workerFilesIn } from "./workers/workerWarm";
 import { t } from "./i18n";
 import { demandStuckSince, netAhead, retryPackDownloads, saveRoom, startDemand, stationsAhead, submitNetwork } from "./workers/demandClient";
 import { startDemandViews, viewStats } from "./map/demandViews";
+import { cyclingAt } from "./map/intercityView";
 import { startTripView } from "./map/tripView";
 import { modeColours } from "./game/palette";
 import { setClockDiagnosis } from "./game/diagnostics";
@@ -526,6 +527,10 @@ const NET_FIRST = new Set(["line", "station", "train", "busStop"]);
 let netFirstAt = { x: NaN, y: NaN, t: 0, hit: false };
 const netFirst = (x: number, y: number) => {
   if (tool.peek() !== "select" || linking.peek() !== null) return false;
+  // fork (dev): with a city or a bubble selected the next click is for a second dot, and a repeated click goes on through the dots
+  // layered there: the dots come before the stations under them
+  const k = selection.peek()?.kind;
+  if (k === "city" || k === "commuters" || cyclingAt(x, y)) return false;
   // T-1550: with the zone bubbles drawn (zoom 8.5 and below, `OVERVIEW_ZOOM`) the lines are a few pixels across them and a bubble is the target
   if (cityOverview.peek()) return false;
   // a pointer move asks this several times (the tag, the cursor, the track tag): one pick serves them

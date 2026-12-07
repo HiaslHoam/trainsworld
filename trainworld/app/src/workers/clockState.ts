@@ -14,7 +14,7 @@ import { kindOfIn, rowOfDay, rowOfIn, type DayRow, type HolidayData } from "../g
 import { shiftAt } from "../game/localTime";
 import { between, lagged, table, type KindOf, type PerHour } from "../game/moneyTiming";
 import { type PlaceOutlines } from "../map/coarseOutlines";
-import { NEW_LINE_CARS, START_CLOCK, type GameMode, type DayLedger, type HourLedger, type NewHeadways, type GuideSave, type Achieved } from "./saveFile";
+import { NEW_LINE_CARS, START_CLOCK, type GameMode, type DayLedger, type HourLedger, type NewHeadways, type GuideSave, type Achieved, type SubsidyRec } from "./saveFile";
 import type { FromClock } from "./protocol";
 import { loadFailKey } from "../game/loadText";
 import { letGoSlot, saves } from "./slots";
@@ -198,6 +198,39 @@ export let stars = new Map<string, number>();
 export let goals = new Map<string, Record<string, number>>();
 /** T-2124: the achievement steps earned; null for an older save until the page has worked them out */
 export let achievements: Map<string, Achieved> | null = new Map();
+/** Fork (dev): the subsidies taken, failed or declined, by catalogue id (game/subsidies.ts) */
+export let subsidies: Record<string, SubsidyRec> = {};
+export function putSubsidies(v: Record<string, SubsidyRec>) { subsidies = v; }
+/** Fork (dev): a subsidy move. Cash is in US$ millions as the sim holds it. r 0 done, else refused (a sandbox, an unknown or settled one). */
+export function subsidyOp(m: Extract<import("./protocol").ToClock, { kind: "subsidy" }>): number {
+  const a = api!;
+  if (mode === "sandbox") return 1;
+  const r = subsidies[m.id];
+  if (m.op === "accept") {
+    if (r) return 1;
+    subsidies[m.id] = { status: "active", at: m.day, grant: m.grant, fine: m.fine, deadline: m.deadline };
+    a.set_cash(a.cash() + m.grant);
+  } else if (m.op === "decline") {
+    if (r) return 1;
+    subsidies[m.id] = { status: "declined", at: m.day, grant: 0, fine: 0, deadline: m.day };
+  } else if (!r) return 1;
+  else if (m.op === "done") {
+    if (r.status !== "active") return 1;
+    r.status = "done";
+    r.doneDay = m.day;
+  } else if (m.op === "fail") {
+    if (r.status !== "active") return 1;
+    r.status = "failed";
+    a.set_cash(a.cash() - r.fine);
+  } else if (m.op === "pay") {
+    if (r.status !== "done" || (r.paidDay !== undefined && m.day <= r.paidDay) || !(m.amount > 0)) return 1;
+    r.paidDay = m.day;
+    r.paid = (r.paid ?? 0) + m.amount;
+    a.set_cash(a.cash() + m.amount);
+  } else return 1;
+  if (kept) kept.cash = a.cash();
+  return 0;
+}
 /** T-706: each line's station note and the city it was chosen in */
 export let lineNotes = new Map<string, [number, string]>();
 /** T-3319: the bullet shape of each line the player gave one, by line id (game/lineShapeState.ts) */

@@ -195,10 +195,19 @@ const OPEN_AREA: [&str; 32] = [
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "NO", "IS", "CH", "LI", "GB",
 ];
 const OPEN_AREA_BORDER: f64 = 0.5;
+/// Fork change (dev, 2026-12): country pairs whose trips take no border factor at all, as within one
+/// country: one language, no checks, and a rail corridor (Munich - Salzburg - Vienna) the plain 0.5
+/// halved (Munich - Vienna came out at 2,340 trips a day, Munich - Linz 6,338). Their pull stays the
+/// abroad one. pipeline/market_zones.py (`NO_BORDER_PAIRS`) and app/src/game/marketRule.ts
+/// (`NO_BORDER_PAIRS`) must use the same list.
+const NO_BORDER_PAIRS: [(&str, &str); 1] = [("AT", "DE")];
+pub(super) fn no_border(a: &str, b: &str) -> bool {
+    NO_BORDER_PAIRS.iter().any(|&(x, y)| (a == x && b == y) || (a == y && b == x))
+}
 /// The border factor from a place in country `a` with income `inc` to one in country `b`.
 fn border_factor(rule: &Rule, a: &str, inc: f64, b: &str) -> f64 {
     let general = rule.border * inc.powf(rule.border_eps);
-    if a == b {
+    if a == b || no_border(a, b) {
         1.
     } else if OPEN_AREA.contains(&a) && OPEN_AREA.contains(&b) {
         OPEN_AREA_BORDER.max(general)

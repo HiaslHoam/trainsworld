@@ -461,7 +461,7 @@ async function exploreMarket(end: "home" | "work", cells: Uint32Array, fars: Mar
 }
 
 /** How far a trip tool's end may be from a far 6 km zone's centre and still be read as in it, m. */
-const FAR_ZONE_M = 6000;
+const FAR_ZONE_M = 12000; // fork (dev): was 6000; in a thin region pack the town fell through to the whole 150 km region
 /** The same for a far place's mean trip end, m. */
 const FAR_PLACE_M = 60000;
 

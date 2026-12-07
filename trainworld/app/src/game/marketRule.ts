@@ -6,6 +6,7 @@
 // answers between places with no station at once and names the parts of the sim's minutes.
 // checks/t1148-market-rule.mjs holds it to the sim's figures on a few thousand pairs.
 
+import { applyMarketBoost } from "./marketFork";
 import { signal } from "@preact/signals";
 import { CITIES, REGISTRY, widenBox, zoneBox, ZONE_REACH_M } from "./cities";
 import { dataUrl } from "./dataBase";
@@ -69,6 +70,9 @@ export const AIR_USD_PER_KM = 0.05;
 const BETA = 0.1, DAMP_MIN = 60;
 const OPEN_AREA = new Set(["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "NO", "IS", "CH", "LI", "GB"]);
 const OPEN_AREA_BORDER = 0.5;
+/** Fork change: country pairs with no border factor (sim/src/demand/intercity.rs `NO_BORDER_PAIRS`). */
+const NO_BORDER_PAIRS: [string, string][] = [["AT", "DE"]];
+const noBorder = (a: string, b: string) => NO_BORDER_PAIRS.some(([x, y]) => (a === x && b === y) || (a === y && b === x));
 const HOKKAIDO_LAT = 41.4;
 
 /** A car carried over water: the fare per car in dollars and the minutes beyond the straight drive
@@ -165,6 +169,7 @@ export const marketRowsReady = signal(false);
 /** Use these rows ({zone id: row}, as market-rows.json). */
 export function setMarketRows(byZone: Record<string, MarketRow>) {
   rows = new Map();
+  applyMarketBoost(byZone, REGISTRY.market.places);
   // in registry order, as the sim reads them
   for (const c of CITIES) {
     const r = byZone[c.id];
@@ -388,7 +393,7 @@ const tail = (d: number) => {
 const income = (r: MarketRow) => Math.min(r.inc, 1);
 function border(p: MarketRow, q: MarketRow): number {
   const general = RULE.border * income(p) ** RULE.border_eps;
-  if (p.country === q.country) return 1;
+  if (p.country === q.country || noBorder(p.country, q.country)) return 1;
   return OPEN_AREA.has(p.country) && OPEN_AREA.has(q.country) ? Math.max(OPEN_AREA_BORDER, general) : general;
 }
 /** T-3240: q's pull on trips from p at `d` km, plus T-3254's unfaded local pull (intercity.rs
