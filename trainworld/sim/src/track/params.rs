@@ -211,6 +211,20 @@ pub const UPKEEP_ONE_PLATFORM_SHARE: f64 = 0.6;
 /// week. Construction and train prices stay real. The one constant: running costs here, fares in
 /// app/src/game/money.ts (which reads it through `TrackApi.money_params`).
 pub const ECONOMY: f64 = 100.0;
+/// Fork (dev, 2026-12): the scale a game runs at, `ECONOMY` unless the player set another (a harder game earns
+/// and spends fewer times a real day; 1 is real money). The page sets it per game (`TrackApi::set_economy`, kept in
+/// the save header); every figure the sim scales reads `economy()`.
+static ECONOMY_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn economy() -> f64 {
+    match ECONOMY_NOW.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ECONOMY,
+        b => f64::from_bits(b),
+    }
+}
+pub fn set_economy_scale(x: f64) {
+    let v = if x.is_finite() { x.clamp(1.0, 1000.0) } else { ECONOMY };
+    ECONOMY_NOW.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 
 // ---- buses (T-1464, notes/T-1445.md) ----
 
@@ -319,6 +333,37 @@ pub struct CarSpec {
     pub run_car_km: f64,
     pub riders_scale: f64,
     pub fleet: usize,
+}
+
+/// Fork (dev): a kind of ordinary rail train a line can run (the line panel's train editor). Each figure is a
+/// multiple of the standard train's (`TRAIN_TYPES[0]`): `riders` of a car's riders (what it holds), `price` of a car's
+/// price (counted in standard cars, so the fleet buys it as such), `run` of its running cost. `v_kmh` is its top speed,
+/// `max_cars` the longest train it runs (0: as the platforms allow). `comfort` (1 to 5) and `electric` are kept and
+/// shown but not used yet: comfort will enter the perceived minutes by trip length, electric needs electrified track.
+/// Not on buses, ferries, trams or high-speed lines, which have their own kinds.
+pub struct TrainType {
+    pub id: &'static str,
+    pub riders: f64,
+    pub price: f64,
+    pub run: f64,
+    pub v_kmh: f64,
+    pub max_cars: u8,
+    pub comfort: u8,
+    pub electric: bool,
+}
+
+/// Regional EMU (a BR 442 or 425), high-capacity double-deck commuter (a Desiro HC), railbus (a Stadler Regio-Shuttle),
+/// long-distance (an intercity set, more room and comfort a rider).
+pub const TRAIN_TYPES: [TrainType; 4] = [
+    TrainType { id: "regional", riders: 1.0, price: 1.0, run: 1.0, v_kmh: 160.0, max_cars: 0, comfort: 3, electric: true },
+    TrainType { id: "commuter", riders: 1.45, price: 1.4, run: 1.25, v_kmh: 160.0, max_cars: 0, comfort: 2, electric: true },
+    TrainType { id: "railbus", riders: 0.4, price: 0.4, run: 0.5, v_kmh: 120.0, max_cars: 2, comfort: 2, electric: false },
+    TrainType { id: "longhaul", riders: 0.8, price: 1.7, run: 1.3, v_kmh: 160.0, max_cars: 0, comfort: 5, electric: true },
+];
+
+/// The train type of index `i` (a number out of range is the standard train).
+pub fn train_type(i: u8) -> &'static TrainType {
+    TRAIN_TYPES.get(i as usize).unwrap_or(&TRAIN_TYPES[0])
 }
 
 /// Everything that differs between kinds of track.

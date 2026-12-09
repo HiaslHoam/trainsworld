@@ -471,7 +471,7 @@ export function buildSnapshot(): NetworkSnapshot {
       // T-3758: what fare zones read, only while the fares have areas
       ...(fares.zones && a.line_fare_dist(id) ? { fareDist: true } : {}),
       ...(fares.zones && !bus && !ferry ? passFaresOf(a, id) : {}),
-      turnaroundS: li[i + 20], cars: bus ? BUS_DEMAND_CARS : ferry ? BOATS[boat].cars : li[i + 21],
+      turnaroundS: li[i + 20], cars: bus ? BUS_DEMAND_CARS : ferry ? BOATS[boat].cars : li[i + 21] * a.line_cap_scale(id), // fork (dev): a train type's riders a car
       ...(bus ? { catches: bus } : {}),
       // T-798: a circle's riders ride on round through its first stop, standing the dwell there
       ...(a.line_loop(id) === 1 ? { wrapS: Math.max(1, li[i + 19]) } : {}),

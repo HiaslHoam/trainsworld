@@ -26,6 +26,7 @@ import { holidayOn, kindIn, lineCountry } from "./holidays";
 import type { Demand, LineInput, LineStats } from "./types";
 import type { Vehicle } from "./vehicle";
 import { cameraMoving, guideVerbose } from "./ui";
+import { trainType } from "./trainTypes";
 
 export interface LineToday {
   /** riders boarded in the past 24 hours, or yesterday (a change of line boards again), the line's own stops */
@@ -192,14 +193,20 @@ export function runningToday(l: LineInput, st: LineStats): number {
   const t = (clock.now() + st.shift) / 3600, t0 = t - 24;
   const held = todayService.value.get(l.id);
   const tph = held ? held.tph : l.tphP;
-  const cars = held?.cars ?? st.cars;
-  const k = trainKind(m, st.fast, st.tram);
+  const cars = held ? held.cars / (st.fast || st.tram || st.bus ? 1 : trainType(st.ttype).riders) : st.cars; // fork (dev): demand's cars carry the type's riders
+  const k = trainKind(m, st.fast, st.tram, st.ttype);
   let cost = 0;
+  // fork (dev): a weekend's or a holiday's hours run the line's own weekend trains (`restTph`, by demand level), not the
+  // weekday ones the fares were solved with: the Lines tab showed a Saturday's fares against a weekday's running cost
+  const country = lineCountry(l.stops);
+  const level = { high: 0, medium: 1, low: 2 } as const;
   for (let h = Math.floor(t0); h < t; h++) {
     const p = periodAt(h * 3600);
+    const kind = kindIn(country, Math.floor(h / 24));
+    const rest = (kind === 1 || kind === 2 || kind === 3) && st.restTph ? st.restTph[level[PERIODS[p].demand]] : undefined;
     // T-1464: a bus line's buses cost a bus-km each
     const perKm = st.bus?.ferry ? boatRunKm(m, boatOf(st.bus)) : st.bus ? m.runCostBusKm : k.runCostTrainKm + cars * k.runCostCarKm;
-    cost += tph[p] * (st.oneWay ? 1 : 2) * st.km * perKm * m.economy *(Math.min(h + 1, t) - Math.max(h, t0));
+    cost += (rest ?? tph[p]) * (st.oneWay ? 1 : 2) * st.km * perKm * m.economy *(Math.min(h + 1, t) - Math.max(h, t0));
   }
   // T-2669: at its countries' prices, as the clock worker drains it
   return cost * lineRunFactor(l.num) + twinsToo(st, runningToday);

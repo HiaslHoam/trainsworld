@@ -275,6 +275,8 @@ pub struct LineData {
     pub cars: u8,
     /// High-speed trains (T-817): top speed 320 km/h on high-speed track, dearer cars and running.
     pub fast: bool,
+    /// Fork (dev): the train type of an ordinary rail line, an index into `params::TRAIN_TYPES` (0 the standard train).
+    pub ttype: u8,
     /// A bus line (T-1464): its route; its stops and path stay empty (`bus::plan` places the stops).
     pub bus: Option<BusRoute>,
     /// A ferry line (T-2193): its route on water; its stops are its ports, its path stays empty.
@@ -791,6 +793,8 @@ pub struct Network {
     pub line_turn: Vec<f32>,
     pub line_cars: Vec<u8>,
     pub line_fast: Vec<bool>,
+    /// Per line: its train type (fork), an index into `params::TRAIN_TYPES`.
+    pub line_ttype: Vec<u8>,
     /// Per line: its bus route (T-1464), None for a rail line.
     pub line_bus: Vec<Option<BusRoute>>,
     /// Per line: its ferry route (T-2193), None for any other line.

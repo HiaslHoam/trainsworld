@@ -2,6 +2,7 @@
 
 import { TrackApi } from "../wasm/track/sim"; // the track model only (T-051)
 import { isCity } from "../game/cities";
+import { HIGH_SPEED } from "../game/trainTypes";
 import { headwaysFor, NEW_LINE } from "../game/newLine";
 import { zonesOf } from "../game/fareZones";
 import { letterOf } from "../game/lineLetter";
@@ -454,6 +455,24 @@ function applyInner(op: EditOp): Applied {
     }
     case "lineFast":
       return { r: a.set_line_fast(op.line, op.fast) };
+    case "lineType": {
+      // fork (dev): the high-speed type is the sim's `fast` kind, so choosing it or leaving it switches that, as one undo
+      const fast = op.ttype === HIGH_SPEED;
+      let joined = false;
+      if (fast !== a.line_fast(op.line)) {
+        const r = a.set_line_fast(op.line, fast);
+        if (r !== 0) return { r };
+        a.join_edit(true);
+        joined = true;
+      }
+      if (!fast) {
+        const r = a.set_line_ttype(op.line, op.ttype, op.double);
+        if (r !== 0 || op.cars === undefined) return { r };
+        if (!joined) a.join_edit(true);
+      } else if (op.cars === undefined) return { r: 0 };
+      else if (!joined) a.join_edit(true);
+      return { r: a.set_line_cars(op.line, Math.max(0, Math.min(255, Math.round(op.cars)))) };
+    }
     case "lineOneWay":
       return { r: a.set_line_one_way(op.line, op.oneWay) };
     case "linePairs":

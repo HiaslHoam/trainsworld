@@ -51,6 +51,7 @@ import { createMap } from "./map/mapView";
 import { startRealNetwork } from "./map/realNetwork";
 import { startRealStations } from "./map/realStations";
 import { startCityBoundaries } from "./map/cityBoundaries";
+import { startSubsidyHint } from "./map/subsidyHint";
 import { startZoneLoading } from "./map/zoneLoading";
 import { startRealmOverlay } from "./map/realmOverlay";
 import { openedZones } from "./game/openedZones";
@@ -236,6 +237,7 @@ if (!urlChoice) map.jumpTo(worldCover(map.getContainer()));
 // T-2774: the launch video's view (`?video=1`, video.tsx) has no boundaries and nothing darkened
 if (!VIDEO) {
   startCityBoundaries(map);
+  startSubsidyHint(map); // fork: the line of a subsidy offer hovered in the Money tab
   startZoneLoading(map); // T-343: zones whose demand has not arrived, grey with a loading bar
   startRealmOverlay(map); // T-975: the realms not shown, dark with a button each
 } else void import("./video").then((m) => m.startVideo(map));

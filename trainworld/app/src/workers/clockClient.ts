@@ -698,6 +698,8 @@ function toWorld(s: ClockState, keep = true, step?: RowStep | null): WorldView {
       cars: l.cars,
       carsSet: l.carsSet,
       fast: l.fast,
+      ttype: l.ttype,
+      double: l.double,
       tram: l.tram,
       upkeep: l.upkeep * 1e6,
       stretches: Array.from({ length: l.stretchSpeeds.length / 3 }, (_, k) => ({ reached: l.stretchSpeeds[3 * k], limit: l.stretchSpeeds[3 * k + 1], why: l.stretchSpeeds[3 * k + 2] })),
@@ -998,6 +1000,11 @@ export function postAchievements(got: Record<string, Omit<import("./saveFile").A
 /** Fork (dev): a subsidy move (game/subsidies.ts); the worker pays or fines and keeps the record in the save. */
 export function postSubsidy(m: Extract<ToClock, { kind: "subsidy" }>) {
   current?.post(m);
+}
+/** Fork (dev): set the economy scale (1 to 100); the worker keeps it in the save. */
+export function postEconomy(value: number) {
+  if (!current || coopHostOnly()) return;
+  current.post({ kind: "economy", value });
 }
 /** Ask the clock worker an inspector question (T-031); null before the worker is there. */
 export function queryClock(q: Extract<ToClock, { kind: "query" }>["q"], soon = false): Promise<Float64Array | null> {

@@ -66,7 +66,7 @@ export const boatsBought = (k: { price: number; spare: number }, n: number): str
 function stockOf(m: MoneyState, st: LineStats, v: Vehicle): { unit: (n: number) => string; per: number; price: number; spare: number } | null {
   if (onRails(v)) {
     if (!st.cars) return null;
-    const k = trainKind(m, st.fast, st.tram);
+    const k = trainKind(m, st.fast, st.tram, st.ttype);
     return { unit: carsText, per: st.cars, price: k.carPrice, spare: k.spare };
   }
   const [owned, needed, price] = v === "boat" ? boatFleet(m, st) : [m.fleetBus, m.busesNeeded, m.busPrice];

@@ -14,6 +14,17 @@ impl TrackApi {
     pub fn set_cash(&mut self, v: f64) {
         self.cash = v;
     }
+    /// Fork (dev): the game's economy scale (`params::economy`): fares and running costs and upkeep per game day count
+    /// this many times the real figures. Clamped to 1..1000; applies to every game on this model.
+    pub fn set_economy(&mut self, x: f64) {
+        let was = economy();
+        set_economy_scale(x);
+        if economy() != was {
+            // the kept money (`wasm/kept.rs`) and the touched rows hold running costs and upkeep worked out at the old scale
+            self.kept.everything();
+            self.touched.everything();
+        }
+    }
     pub fn set_unlimited(&mut self, on: bool) {
         self.unlimited = on;
     }
@@ -130,7 +141,7 @@ impl TrackApi {
     /// `ECONOMY` times (T-081).
     pub fn money_params(&self) -> Vec<f64> {
         vec![
-            CAR_PRICE, RUN_COST_CAR_KM, ECONOMY, RUN_COST_TRAIN_KM, HS_CAR_PRICE, HS_RUN_COST_CAR_KM, HS_RUN_COST_TRAIN_KM,
+            CAR_PRICE, RUN_COST_CAR_KM, economy(), RUN_COST_TRAIN_KM, HS_CAR_PRICE, HS_RUN_COST_CAR_KM, HS_RUN_COST_TRAIN_KM,
             UPKEEP_GROUND_KM, UPKEEP_STATION, crate::track::cost::track_factor(1, TrackKind::Regular), crate::track::cost::track_factor(2, TrackKind::HighSpeed),
             // T-1464: a bus's price US$M, running cost per bus-km and a route's upkeep a day per
             // road-km US$, a route's price per road-km US$M
@@ -341,8 +352,10 @@ pub(super) fn running_cost_with(world: &TrackWorld, run_factor: &[f64], row: usi
                 // T-2669: priced in its countries' money, so a km costs the factor's share
                 let tk = n.line_tph_on(l, row, lev) as f64 * s.live_runs() as f64 * s.runs[0].len / 1000.0 * run_factor.get(l).copied().unwrap_or(1.0);
                 let k = fleet_kind(n, l);
-                train_km[k] += tk;
-                car_km[k] += tk * s.cars as f64;
+                // fork (dev): a train type's running cost multiple
+                let run = n.line_type(l as u32).run;
+                train_km[k] += tk * run;
+                car_km[k] += tk * run * s.cars as f64;
             }
         }
         let ordinary = train_km[0] * RUN_COST_TRAIN_KM + car_km[0] * RUN_COST_CAR_KM;
@@ -351,7 +364,7 @@ pub(super) fn running_cost_with(world: &TrackWorld, run_factor: &[f64], row: usi
         let boats = train_km[3] * RUN_COST_BOAT_KM + train_km[5] * SMALL_RUN_COST_BOAT_KM + train_km[6] * LARGE_RUN_COST_BOAT_KM;
         let tram = &TrackKind::Tram.spec().car;
         let trams = train_km[4] * tram.run_train_km + car_km[4] * tram.run_car_km;
-        (ordinary + fast + bus + boats + trams) * ECONOMY / 1e6
+        (ordinary + fast + bus + boats + trams) * economy() / 1e6
     }
 }
 
@@ -421,7 +434,8 @@ impl TrackApi {
     /// its kind.
     pub fn line_train_cost(&self, line: u32) -> f64 {
         let Some(s) = self.w.svc.lines.get(line as usize).filter(|s| s.ok && !s.running) else { return 0.0 };
-        let want = s.trains.iter().copied().max().unwrap_or(0) * s.cars;
+        let price = self.w.net.line_type(line).price;
+        let want = ((s.trains.iter().copied().max().unwrap_or(0) * s.cars) as f64 * price).ceil() as u32;
         let k = fleet_kind(&self.w.net, line as usize);
         let spare = self.fleet[k].saturating_sub(cars_needed(&self.w)[k]);
         want.saturating_sub(spare) as f64 * CAR_PRICES[k]
@@ -436,6 +450,38 @@ impl TrackApi {
     pub fn set_line_fast(&mut self, id: u32, fast: bool) -> u32 {
         let Some(mut d) = self.w.net.line_data(id) else { return self.refuse(Issue::NoSuchLine { line: id }) };
         d.fast = fast;
+        self.run(Op::Line { id, data: Some(d) })
+    }
+    /// Fork (dev): a line's train type (index into `TRAIN_TYPES`, 0 for lines without types).
+    pub fn line_ttype(&self, line: u32) -> u8 {
+        if self.w.net.line_ok(line) { self.w.net.line_type_id(line) } else { 0 }
+    }
+    /// Fork (dev): whether a line's trains run in double traction (two units coupled).
+    pub fn line_double(&self, line: u32) -> bool {
+        self.w.net.line_ok(line) && self.w.net.line_units(line) == 2
+    }
+    /// Fork (dev): the type's capacity factor against the standard car.
+    pub fn line_cap_scale(&self, line: u32) -> f64 {
+        if self.w.net.line_ok(line) { self.w.net.line_type(line).riders as f64 } else { 1.0 }
+    }
+    /// Fork (dev): the type table, 8 numbers per type: riders, price, run cost, top km/h, most cars,
+    /// comfort, electric, id.
+    pub fn train_types() -> Vec<f64> {
+        crate::track::params::TRAIN_TYPES.iter().enumerate()
+            .flat_map(|(i, t)| [t.riders as f64, t.price as f64, t.run as f64, t.v_kmh as f64, t.max_cars as f64, t.comfort as f64, t.electric as u8 as f64, i as f64])
+            .collect()
+    }
+    /// A line's trains' type (fork, dev); too many cars for the type are cut to its most.
+    /// `double` couples two units a train (bit 4 of the stored byte): the cars count is the whole train's, so going
+    /// double doubles it and going single halves it, and a type's most cars is per unit.
+    pub fn set_line_ttype(&mut self, id: u32, t: u8, double: bool) -> u32 {
+        let Some(mut d) = self.w.net.line_data(id) else { return self.refuse(Issue::NoSuchLine { line: id }) };
+        let ty = crate::track::params::train_type(t);
+        let was_double = d.ttype & 0x10 != 0;
+        d.ttype = (if (t as usize) < crate::track::params::TRAIN_TYPES.len() { t } else { 0 }) | if double { 0x10 } else { 0 };
+        if d.cars > 0 && double != was_double { d.cars = if double { d.cars.saturating_mul(2) } else { d.cars.div_ceil(2) }; }
+        let most = ty.max_cars.saturating_mul(if double { 2 } else { 1 });
+        if ty.max_cars > 0 && d.cars > most { d.cars = most; }
         self.run(Op::Line { id, data: Some(d) })
     }
     /// Per stretch between stops of run 0 (T-817): the highest speed the trains reach there, the

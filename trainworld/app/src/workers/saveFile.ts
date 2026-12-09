@@ -28,7 +28,7 @@ export const SAVE_MAGIC = "TWG1";
 export const SAVE_FORMAT = 1;
 /** T-4014: this build's save level, sim/src/track/save.rs `LEVEL` (a Rust test there pins this line to it), here so
  * both threads can refuse a newer save without the track model. */
-export const SAVE_LEVEL = 41;
+export const SAVE_LEVEL = 42;
 /** SPEC 8: a new game starts on day 1 at 07:00 (game seconds). */
 export const START_CLOCK = 86400 + 7 * 3600;
 /** SPEC 6.4: US$10B to start (T-2271), in US$M; a sandbox's money since the start is the cash minus this (T-728). */
@@ -174,6 +174,8 @@ export interface SaveHeader {
   achievements?: Record<string, Achieved>;
   /** Fork (dev): the government subsidies taken, failed or declined, by catalogue id (game/subsidies.ts); absent: none */
   subsidies?: Record<string, SubsidyRec>;
+  /** Fork (dev): the economy scale this game runs at (game days earn this many real days; the sim's `economy()`); absent: 100 */
+  economy?: number;
   /** T-2395: where the game opens, a zone id or `WORLD_HOME`; absent: as `startOpenFit` picks */
   home?: string;
   /** T-3115: the Community share this game is a copy of (game/sharedSave.ts); a copy plays as normal but its
@@ -206,7 +208,7 @@ export interface GuideSave { done: number; hidden?: true; closed?: true; card?: 
 const HEADER_FIELDS: Record<keyof SaveHeader, true> = {
   game: true, format: true, city: true, region: true, cities: true, clock: true, cash: true, loan: true, loanPay: true, loanDays: true, fleet: true, fleetFast: true,
   fleetBus: true, fleetFerry: true, fleetFerrySmall: true, fleetFerryLarge: true, fleetTram: true, fares: true, ledger: true, hours: true, regions: true, lineDays: true, stars: true, goals: true, notes: true, shapes: true, hidden: true, schematic: true, mode: true, start: true,
-  dayShift: true, opened: true, demandFine: true, demandBuilt: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, guide: true, achievements: true, subsidies: true, home: true, copy: true, modded: true,
+  dayShift: true, opened: true, demandFine: true, demandBuilt: true, newCars: true, newHeadway: true, newWeekendShare: true, level: true, guide: true, achievements: true, subsidies: true, economy: true, home: true, copy: true, modded: true,
 };
 /** T-3115: the header fields, for checking a stranger's save (game/sharedSave.ts) */
 export const SAVE_HEADER_FIELDS: ReadonlySet<string> = new Set(Object.keys(HEADER_FIELDS));
@@ -226,7 +228,7 @@ export type GameMode = "normal" | "sandbox";
 /** How a new game starts (T-728): its mode, its start zone (none for the world map), and for a
  * sandbox the start zone's real network as save bytes (T-731). */
 /** `rightHand` (T-3297): the running side picked, false for trains, trams and buses keeping left; absent: right */
-export interface NewGameSpec { mode: GameMode; start?: string; real?: ArrayBuffer; rightHand?: boolean }
+export interface NewGameSpec { mode: GameMode; start?: string; real?: ArrayBuffer; rightHand?: boolean; /** Fork (dev): the economy scale, 1 to 100 (absent: 100) */ economy?: number }
 
 /**
  * Whether this build can open the save: it names the registry's world (or none, as legacy NYC

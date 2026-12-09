@@ -76,10 +76,15 @@ pub fn bus_kmh_at(car_kmh: f64, lane: f64) -> f64 {
 /// the same place (Anita, 11-21: trunk roads through city centres "75km/hing them is definitely concerning"; "lower
 /// it to like 150%"; then "ok sure we can do 25 35 35 49": plain and BRT on the street, then on a trunk road).
 pub const BUS_TRUNK_MAX_X: f64 = 1.4;
+/// Fork (dev): the cap in open country, where nothing holds a bus to the street speed (2.1 x 37 is past 75).
+pub const BUS_TRUNK_OPEN_X: f64 = 2.1;
 
 /// A bus's moving speed on a trunk road on a line whose floor is `lane`: `bus_fast_kmh` at `BUS_TRUNK_MAX_X`.
 pub fn bus_trunk_kmh(road_kmh: f64, street_kmh: f64, lane: f64) -> f64 {
-    bus_fast_kmh(road_kmh, street_kmh, lane, BUS_TRUNK_MAX_X)
+    // fork (dev): the cap rises from `BUS_TRUNK_MAX_X` in a dense centre to `BUS_TRUNK_OPEN_X` in open country, where a bus
+    // on a trunk road or motorway then keeps its share of the road's car (75) instead of the 52 the dense cap gave
+    let open = ((street_kmh - CAR_CITY_KMH) / (CAR_TOWN_KMH - CAR_CITY_KMH)).clamp(0.0, 1.0);
+    bus_fast_kmh(road_kmh, street_kmh, lane, BUS_TRUNK_MAX_X + (BUS_TRUNK_OPEN_X - BUS_TRUNK_MAX_X) * open)
 }
 
 /// A bus's moving speed on a trunk road where the road's car runs at `road_kmh` and the car's local streets at

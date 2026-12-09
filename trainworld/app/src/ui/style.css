@@ -2388,3 +2388,32 @@ html.ui-hidden .ui-hint.on { display: block; }
 .coop-panel .coop-online input { font: inherit; padding: 4px 6px; min-width: 0; }
 .coop-panel .coop-host-row, .coop-panel .coop-game { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
 .coop-panel .coop-host-row input { flex: 1; }
+
+/* fork (dev): the train panel (TrainPanel.tsx) and its sketches (TrainSketch.tsx) */
+.train-sketch { display: block; width: 100%; height: auto; max-height: 120px; }
+.train-open { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 150px; padding: 4px 8px; background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; color: var(--text); cursor: pointer; }
+.train-open:hover { border-color: var(--accent); }
+.train-open .train-sketch { height: 36px; }
+.train-open-name { font-size: 12px; }
+.saves-panel.train-panel { width: min(980px, calc(100vw - 40px)); }
+.tp-body { display: grid; grid-template-columns: minmax(240px, 300px) 1fr; gap: 16px; padding: 14px 18px 18px; overflow: auto; }
+.tp-types { display: flex; flex-direction: column; gap: 8px; }
+.tp-type { display: flex; flex-direction: column; gap: 3px; text-align: left; padding: 8px 10px; background: var(--bg); border: 1px solid var(--rule); border-radius: 8px; color: var(--text); cursor: pointer; font: inherit; }
+.tp-type:hover { border-color: var(--text); }
+.tp-type.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.tp-type .train-sketch { height: 44px; max-height: 44px; }
+.tp-type span { font-size: 12px; opacity: 0.75; }
+.tp-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.tp-stage { padding: 14px 10px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); overflow-x: auto; }
+.tp-stage .train-sketch { height: 110px; max-height: none; min-width: 320px; }
+.tp-figs { border-collapse: collapse; width: 100%; }
+.tp-figs th { text-align: left; font-weight: 400; opacity: 0.7; padding: 3px 12px 3px 0; white-space: nowrap; vertical-align: top; }
+.tp-figs td { padding: 3px 0; }
+.tp-note { font-size: 12px; opacity: 0.6; }
+.train-comfort { display: inline-flex; gap: 3px; vertical-align: middle; }
+.train-comfort i { width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--text); opacity: 0.5; }
+.train-comfort i.on { background: var(--accent); border-color: var(--accent); opacity: 1; }
+@media (max-width: 760px) { .tp-body { grid-template-columns: 1fr; } }
+.tp-now { margin-left: 6px; font-size: 11px; font-weight: 400; font-style: normal; padding: 1px 6px; border-radius: 8px; background: var(--rule); }
+.tp-buy { display: flex; align-items: center; gap: 12px; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--rule); }
+.tp-now-line { flex: 1; font-size: 13px; opacity: 0.75; }

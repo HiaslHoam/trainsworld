@@ -73,6 +73,11 @@ export function loadPlacesAt(lng: number, lat: number): Promise<void> {
   return loadAll(ids.length ? ids : [cityNear(lng, lat)]);
 }
 
+/** Fork (dev): the lists of the zones whose boxes lie within `km` of (lng, lat) (government subsidies look for towns round a hub) */
+export function loadPlacesNear(lng: number, lat: number, km: number): Promise<void> {
+  return loadAll(CITIES.filter((c) => boxDistance(c, lng, lat) <= km * 1000).map((c) => c.id));
+}
+
 const COUNTRY = new Map(CITIES.map((c) => [c.id, c.country]));
 /** The country of the zone nearest a point. */
 export const countryAt = (lng: number, lat: number) => COUNTRY.get(cityNear(lng, lat));

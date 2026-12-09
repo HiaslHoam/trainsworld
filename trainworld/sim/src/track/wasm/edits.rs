@@ -1004,7 +1004,7 @@ impl TrackApi {
 /// T-4272: each line's weekday trains at their busiest level times its cars, priced (US$M; 0 for a line not running): what
 /// `by_rise` shares trains bought by.
 fn line_car_value(w: &TrackWorld) -> Vec<f64> {
-    w.svc.lines.iter().enumerate().map(|(l, s)| if s.running && l < w.net.line_count() { (s.trains.iter().copied().max().unwrap_or(0) * s.cars) as f64 * CAR_PRICES[fleet_kind(&w.net, l)] } else { 0.0 }).collect()
+    w.svc.lines.iter().enumerate().map(|(l, s)| if s.running && l < w.net.line_count() { (s.trains.iter().copied().max().unwrap_or(0) * s.cars) as f64 * w.net.line_type(l as u32).price * CAR_PRICES[fleet_kind(&w.net, l)] } else { 0.0 }).collect()
 }
 
 /// T-4272: `trains` US$M bought for owed services, shared between the lines by how much their trains rose since `had`

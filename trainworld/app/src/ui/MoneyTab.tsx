@@ -1,5 +1,6 @@
 // The Money tab: cash, the ledger, the fare curve and the fleet.
 
+import { distance } from "../game/format";
 import { boatRunRule, boatsText, busesText, busRouteRule, busRunRule, currencySpec, fromShown, money, moneyCash, price, priceTyped, runCostHere, runCostLine, runCostRule, toShown, upkeepLines } from "../game/format";
 import { roundTo } from "../game/currency";
 import { borrow, repay, setFareBus, setFareCityScale, setFareFerry, setFareHsr, setFareRef, setFareScale, setFareTransfer, stationsById, world } from "../game/world";
@@ -23,7 +24,8 @@ import { Money } from "./MoneyText";
 import { START_CASH } from "../workers/saveFile";
 import { advancedFares, FareButtons, FareGraph, FareNodeRows, farePreview } from "./FareGraph";
 import { MoneyHistory } from "./MoneyHistory";
-import { acceptSubsidy, BONUS_DAYS, BONUS_USD, DEADLINE_DAYS, declineSubsidy, subsidyDay, subsidyOffers, subsidyRecords } from "../game/subsidies";
+import { goToPoint } from "./Search";
+import { acceptSubsidy, BONUS_DAYS, bonusShareAt, DEADLINE_DAYS, declineSubsidy, subsidyDay, subsidyHint, subsidyOffers, subsidyRecords } from "../game/subsidies";
 import { ScopeToggle } from "./listParts";
 import { t, tCountry, tNumber } from "../i18n";
 
@@ -472,21 +474,23 @@ export function MoneyTab() {
 /** Fork (dev): government subsidies (game/subsidies.ts): the offers to take or turn down, and the ones taken. */
 function SubsidyRows() {
   const offers = subsidyOffers.value, recs = subsidyRecords.value, day = subsidyDay.value ?? 0;
+  const bonus = `${Math.round(bonusShareAt(moneyState.value?.economy ?? 100) * 100)} %`;
+  const hint = (e: { from: { at: [number, number] }; to: { at: [number, number] } } | null) => ({ onMouseEnter: () => { subsidyHint.value = e && { from: e.from.at, to: e.to.at }; }, onMouseLeave: () => { subsidyHint.value = null; } });
   if (!offers.length && !recs.length) return null;
   return (
     <>
       <div class="h">{t("moneyTab.subsidies")}</div>
       <ul class="rows">
         {offers.map((o) => (
-          <Row label={<span data-tip={t("moneyTab.subsidyOfferTip", { place: o.def.name, hub: o.def.hubName, km: String(o.def.placeKm), grant: money(o.grant * 1e6), gap: String(Math.round(o.gapKm)), fine: money(o.fine * 1e6), deadline: DEADLINE_DAYS, bonus: price(BONUS_USD), years: Math.round(BONUS_DAYS / 365) })}>{o.def.name}</span>}>
+          <Row label={<span data-tip={t("moneyTab.subsidyOfferTip", { place: o.def.name, hub: o.def.hubName, km: String(o.def.placeKm), grant: money(o.grant * 1e6), gap: String(Math.round(o.gapKm)), fine: money(o.fine * 1e6), deadline: DEADLINE_DAYS, share: bonus, years: Math.round(BONUS_DAYS / 365) })}><button class="btn text" {...hint(o.ends)} onClick={() => goToPoint(o.ends.to.at[0], o.ends.to.at[1])}>{o.ends.from.name} – {o.ends.to.name} · {distance(o.ends.km * 1000)}</button></span>}>
             <span class="group">
               <button class="btn text" data-tip={t("moneyTab.subsidyTake", { grant: money(o.grant * 1e6), fine: money(o.fine * 1e6), days: DEADLINE_DAYS })} onClick={() => acceptSubsidy(o)}>{moneyCash(o.grant * 1e6)}</button>
               <button class="btn text" onClick={() => declineSubsidy(o)}>{t("moneyTab.subsidyDecline")}</button>
             </span>
           </Row>
         ))}
-        {recs.map(({ def, rec }) => (
-          <Row label={<span data-tip={rec.status === "done" ? t("moneyTab.subsidyDoneTip", { bonus: price(BONUS_USD), days: BONUS_DAYS, paid: money((rec.paid ?? 0) * 1e6) }) : undefined}>{def.name}</span>}>
+        {recs.map(({ rec, ends }) => (
+          <Row label={<span data-tip={rec.status === "done" ? t("moneyTab.subsidyDoneTip", { share: bonus, days: BONUS_DAYS, paid: money((rec.paid ?? 0) * 1e6) }) : undefined}><button class="btn text" {...hint(ends)} onClick={() => goToPoint(ends.to.at[0], ends.to.at[1])}>{ends.from.name} – {ends.to.name} · {distance(ends.km * 1000)}</button></span>}>
             {rec.status === "active" ? t("moneyTab.subsidyDaysLeft", { days: Math.max(0, Math.ceil(rec.deadline - day)) })
               : rec.status === "done" ? <Money dollars={(rec.paid ?? 0) * 1e6} />
               : t("moneyTab.subsidyFined", { fine: money(rec.fine * 1e6) })}

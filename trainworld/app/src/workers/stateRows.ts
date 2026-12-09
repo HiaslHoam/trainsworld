@@ -228,6 +228,8 @@ interface LineRead {
   heavy: Heavy;
   auto: Float64Array;
   fast: boolean;
+  ttype: number;
+  double: boolean;
   tram: boolean;
   loopKind: number;
   oneWay: boolean;
@@ -291,7 +293,7 @@ type NodeSets = ReturnType<typeof StateRows.nodeSets>;
 const NO_TABLE = new Float32Array(0);
 
 /** a deep line's own calls before they are made (`StateRows.lines` makes them for every deep line after its first pass) */
-const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), fast: false, tram: false, loopKind: 0, oneWay: false, oneWayByTrack: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
+const NO_OWN: Omit<LineOwn, "busRow"> = { auto: new Float64Array(0), fast: false, ttype: 0, double: false, tram: false, loopKind: 0, oneWay: false, oneWayByTrack: false, limit: 0, fareDist: false, weekend: [], restTph: [], shift: 0,
   tphP: [], periods: 0, periodsOwn: 0, hours: [], hoursOwn: false, rows: undefined, pairs: 0, twinOf: -1 };
 
 const hex = (c: number) => "#" + c.toString(16).padStart(6, "0");
@@ -1236,17 +1238,17 @@ export class StateRows {
       if (!w) continue;
       const id = r.id;
       Object.assign(r, {
-        auto: a.line_auto(id), fast: a.line_fast(id), tram: a.line_tram(id), loopKind: a.line_loop(id), oneWay: a.line_one_way(id), oneWayByTrack: a.line_one_way_by_track(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id),
+        auto: a.line_auto(id), fast: a.line_fast(id), ttype: a.line_ttype(id), double: a.line_double(id), tram: a.line_tram(id), loopKind: a.line_loop(id), oneWay: a.line_one_way(id), oneWayByTrack: a.line_one_way_by_track(id), limit: a.line_limit(id), fareDist: a.line_fare_dist(id), weekend: weekendOf(w[0]), restTph: [...a.line_tph_rest(id)], shift: a.line_shift(id),
         ...periodsOf(a, id, w[1]),
         pairs: r.bus ? 0 : a.line_pairs(id), twinOf: r.bus ? -1 : a.line_twin_of(id),
       } satisfies Omit<LineOwn, "busRow">);
     }
     if (this.busKept.size) for (const id of this.busKept.keys()) if (!seen.has(id) || !busOf.get(id)) this.busKept.delete(id);
     for (const r of read) {
-      const { i, id, ok, running, prev, fresh, heavy, auto, fast, tram, loopKind, oneWay, oneWayByTrack, limit, fareDist, weekend, restTph, shift, upkeep, pairs, twinOf, tphP, periods, periodsOwn, hours, hoursOwn, rows } = r;
+      const { i, id, ok, running, prev, fresh, heavy, auto, fast, ttype, double, tram, loopKind, oneWay, oneWayByTrack, limit, fareDist, weekend, restTph, shift, upkeep, pairs, twinOf, tphP, periods, periodsOwn, hours, hoursOwn, rows } = r;
       // the numbers behind the cheap fields: when all are as kept (and the heavy parts are), the row is the kept one
       const raw = li.slice(i, i + 22);
-      const extra = [upkeep, fast ? 1 : 0, tram ? 1 : 0, loopKind, oneWay ? 1 : 0, oneWayByTrack ? 1 : 0, limit, fareDist ? 1 : 0, shift, pairs, twinOf, ...auto, weekend.length, ...weekend, ...restTph,
+      const extra = [upkeep, fast ? 1 : 0, ttype, double ? 1 : 0, tram ? 1 : 0, loopKind, oneWay ? 1 : 0, oneWayByTrack ? 1 : 0, limit, fareDist ? 1 : 0, shift, pairs, twinOf, ...auto, weekend.length, ...weekend, ...restTph,
         ...tphP, periods, periodsOwn, ...hours, hoursOwn ? 1 : 0, ...(rows ? [rows.figs.length, ...rows.figs, rows.set.length, ...rows.set, rows.auto?.length ?? -1, ...(rows.auto ?? []), rows.weekend.length, ...rows.weekend] : [])];
       const { i: _i, id: _id, ok: _ok, running: _running, bus: _bus, prev: _prev, fresh: _fresh, heavy: _heavy, upkeep: _upkeep, ...own } = r;
       if (!fresh && prev && prev.row.bus === r.busRow && sameNumbers(raw, prev.raw) && sameNumbers(extra, prev.extra)) {
@@ -1264,6 +1266,8 @@ export class StateRows {
         fromStart: heavy.fromStart,
         stopS: heavy.stopS,
         fast,
+        ttype,
+        double,
         tram,
         stretchSpeeds: heavy.stretchSpeeds,
         shift,

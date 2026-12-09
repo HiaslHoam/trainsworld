@@ -241,6 +241,10 @@ export interface LineStats {
   carsSet: number;
   /** high-speed trains (T-817) */
   fast: boolean;
+  /** fork (dev): the train type of an ordinary rail line (`TRAIN_TYPES` index) */
+  ttype: number;
+  /** fork (dev): two units coupled as one train */
+  double: boolean;
   /** a line on tram track (T-2926) */
   tram: boolean;
   /** its share of the upkeep of the track and stations it uses, US$ a game day (T-867) */

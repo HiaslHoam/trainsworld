@@ -19,6 +19,9 @@ import { LINE_VIEW_WIDTH, trafficBands } from "./lineBands";
 import { checkPatches, freshly, freshNow, PerRecord, sameBuilt } from "../game/worldDiff";
 import { backBaseOf } from "./network";
 import { rowKey } from "./trainSlots";
+import { trainType } from "../game/trainTypes";
+/** fork (dev): the riders a car holds against the standard car's, for the line's train type. */
+const capOf = (st: { fast: boolean; tram: boolean; bus?: unknown; ttype: number }) => (st.fast || st.tram || st.bus ? 1 : trainType(st.ttype).riders);
 import { stepSince, timed } from "../game/stepTimes";
 /** two float arrays bit for bit (NaN as NaN) */
 const sameWords = (a: Float32Array, b: Float32Array) => { if (a.length !== b.length) return false; const x = new Uint32Array(a.buffer, a.byteOffset, a.length), y = new Uint32Array(b.buffer, b.byteOffset, b.length); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false; return true; };
@@ -108,8 +111,8 @@ function lineNumbers(w: WorldView, dv: DemandView | null, period: number, purpos
       const g0 = new Float32Array(n - 1), g1 = new Float32Array(n - 1);
       for (let k = 0; k < n - 1; k++) {
         const a = loads[k], b = loads[n - 1 + (n - 2 - k)];
-        g0[k] = trains > 0 ? gauge(a / trains * factor, st.cars) : -1;
-        g1[k] = trains > 0 ? gauge(b / trains * factor, st.cars) : -1;
+        g0[k] = trains > 0 ? gauge(a / trains * factor, st.cars * capOf(st)) : -1;
+        g1[k] = trains > 0 ? gauge(b / trains * factor, st.cars * capOf(st)) : -1;
       }
       return { perDay, g0, g1 };
     });

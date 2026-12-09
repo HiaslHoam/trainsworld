@@ -79,6 +79,7 @@ export function lineGuess(op: EditOp): Show | null {
       return { colours: new Map([[op.line, [(n >> 16) & 255, (n >> 8) & 255, n & 255]]]) };
     }
     case "lineFast": return fields(op.line, { fast: op.fast });
+    case "lineType": return fields(op.line, { ttype: op.ttype, double: op.double });
     case "lineOneWay": return fields(op.line, { oneWay: op.oneWay });
     case "linePairs": return fields(op.line, { pairs: op.on ? 1 : 0 });
     case "lineFareDist": return fields(op.line, { fareDist: op.dist });

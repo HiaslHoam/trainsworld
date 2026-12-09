@@ -22,6 +22,7 @@ import { SettingsTab } from "./SettingsTab";
 import { NewReplyDot, replyTip } from "./FeedbackPanel";
 import { HelpPanel, HelpTopicPanel } from "./HelpPanel";
 import { SchedulePanel } from "./inspector/SchedulePanel";
+import { TrainPanel } from "./inspector/TrainPanel";
 import { StationPanel } from "./inspector/StationPanel";
 import { AdvancedFares } from "./AdvancedFares";
 import { startAccountUi } from "./AccountPanel";
@@ -157,6 +158,7 @@ export function Dock() {
       <HelpPanel />
       <HelpTopicPanel />
       <SchedulePanel />
+      <TrainPanel />
       <StationPanel />
       <AdvancedFares />
       <section class={"pane" + (cur === "build" ? " build-pane" : "")} ref={paneRef}

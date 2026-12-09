@@ -15,6 +15,7 @@ import { game, moneyLag } from "./clockMain";
 import { kept } from "./clockPanic";
 import { moneyPost, patchMode } from "./clockPost";
 import { subsidies } from "./clockState";
+import { trainType } from "../game/trainTypes";
 import { achievements, api, clk, copyOf, costHour, dayShift, fareHour, fares, goals, guide, heldCharges, holidayData, hourLedger, hourShape, incomePerHour, kindOfLine, ledger, LEDGER_DAYS, LEDGER_HOURS, ledgerDay, lineCountries, lineIncome, lineNotes, linePoints, lineRides, lineShares, loan, modded, mode, moneyFrozen, NP, partCost, partFare, partHour, peakC, prices, putHourLedger, putLedger, putLoan, putPartCost, putPartFare, putPartHour, putSettledT, rideHour, ridesPerHour, rowOfLine, runTail, send, settledT, stars, syncHolidays, TEN, upkeepRegions, wallNow } from "./clockState";
 
 /** T-531: each region's ledgers, kept as the network's (a zone id; "" outside every zone or not yet
@@ -167,7 +168,8 @@ function regionLines() {
   for (let i = 0; i < li.length; i += 22) {
     if (li[i + 3] !== 1) continue;
     const id = li[i], km = li[i + 9] / 1000, cars = li[i + 21] || li[i + 8];
-    const [perTrainKm, perCarKm] = a.line_fast(id) ? [prices.hsRunCostTrainKm, prices.hsRunCostCarKm] : [prices.runCostTrainKm, prices.runCostCarKm];
+    const tt = trainType(a.line_ttype(id)); // fork (dev): a train type's running cost
+    const [perTrainKm, perCarKm] = a.line_fast(id) ? [prices.hsRunCostTrainKm, prices.hsRunCostCarKm] : [prices.runCostTrainKm * tt.run, prices.runCostCarKm * tt.run];
     const f = a.line_run_factor(id); // T-2669: its countries' prices
     const ways = a.line_one_way(id) ? 1 : 2; // T-2981
     // the rates from the track model, so the cost drained is that of the trains it runs

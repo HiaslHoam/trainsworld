@@ -9,6 +9,7 @@ import { CITIES, cityById, isCity, zonesTouching, ZONE_REACH_M, type City } from
 import { zoneHolding } from "../game/realms";
 import { cityMatch, matchScore, normalise } from "../game/search";
 import type { GameMode, NewGameSpec } from "../workers/saveFile";
+import { ECONOMY_CHOICES } from "../game/economyChoices";
 import { dataUrl } from "../game/dataBase";
 import { display } from "../game/ui";
 import { startTier } from "../game/startDifficulty";
@@ -138,6 +139,7 @@ async function realNetwork(id: string): Promise<ArrayBuffer> {
 /** The sheet. `onStart` gets the new game, with its real network downloaded when chosen. */
 export function NewGameSheet({ onStart, onBack, heading = true }: { onStart: (spec: NewGameSpec) => void; onBack: () => void; heading?: boolean }) {
   const [mode, setMode] = useState<GameMode>("normal");
+  const [economy, setEconomy] = useState(ECONOMY_CHOICES[0]);
   // T-2123: New York is lit to begin with (the first suggestion); Choose on map is the world start
   const [start, setStart] = useState<string | null>(START_CITIES[0]);
   const [text, setText] = useState("");
@@ -193,7 +195,7 @@ export function NewGameSheet({ onStart, onBack, heading = true }: { onStart: (sp
   };
   const go = async () => {
     if (busy) return;
-    const spec: NewGameSpec = { mode, start: startId ?? undefined, rightHand };
+    const spec: NewGameSpec = { mode, start: startId ?? undefined, rightHand, ...(mode === "normal" && economy !== ECONOMY_CHOICES[0] ? { economy } : {}) };
     if (realOffered && real) {
       setBusy(true);
       try {
@@ -219,6 +221,14 @@ export function NewGameSheet({ onStart, onBack, heading = true }: { onStart: (sp
         {modeBtn("normal", t("newGame.normal"), undefined, first)}
         {modeBtn("sandbox", t("newGame.sandbox"), t("newGame.sandboxTip"))}
       </div>
+      {mode === "normal" && <div class="new-game-economy" data-tip={t("economy.tip")}>
+        <span>{t("economy.label")}</span>
+        <label class="purpose-filter">
+          <select aria-label={t("economy.label")} value={economy} onChange={(e) => setEconomy(Number((e.target as HTMLSelectElement).value))}>
+            {ECONOMY_CHOICES.map((n) => <option value={n}>{t("economy.option", { n })}</option>)}
+          </select>
+        </label>
+      </div>}
       <div class="new-game-where">
         <span class="start-head">{t("newGame.startIn")}</span>
         <div class="new-game-cities">

@@ -369,6 +369,16 @@ export function pricesOf(p: ArrayLike<number>) {
   };
 }
 export let prices = pricesOf([2.5, 2, 100, 9]);
+/** Fork (dev): the game's economy scale (`SaveHeader.economy`); 100 is the published game's. The sim keeps the figure it scales
+ * fares' running costs and upkeep by, so setting it also takes the money parameters again. */
+export const ECONOMY_DEFAULT = 100;
+export let economyScale = ECONOMY_DEFAULT;
+export function setEconomy(x: unknown) {
+  const v = typeof x === "number" && Number.isFinite(x) ? Math.min(ECONOMY_DEFAULT, Math.max(1, x)) : ECONOMY_DEFAULT;
+  economyScale = v;
+  api!.set_economy(v);
+  prices = pricesOf(api!.money_params());
+}
 
 export let freezePort: MessagePort | undefined;
 export let freezeMemory: WebAssembly.Memory | undefined;

@@ -29,6 +29,7 @@ import { stopsById } from "./world";
 import { zonesLoaded } from "./zones";
 import type { LineInput, LineStats, WorldView } from "./types";
 import type { MoneyState } from "../workers/protocol";
+import { trainType } from "./trainTypes";
 
 export const POINTS_PER_TRIP = 20;
 export const POINTS_PER_KM = 1;
@@ -237,8 +238,9 @@ let coverLast = new Map<string, CoverLine>();
 function coverLine(l: LineInput, st: LineStats, money: LineMoney | undefined, dm: LineDemand | undefined, runShares: Shares | undefined, r: RunPrices): CoverLine {
   let fares = 0;
   money?.perHour.forEach((v, p) => { fares += v * PERIOD_HOURS[p] * 1e6; });
-  const tph = dm?.tph ?? l.tphP, cars = dm?.cars ?? st.cars;
-  const [train, car] = st.fast ? [r.hsRunCostTrainKm, r.hsRunCostCarKm] : [r.runCostTrainKm, r.runCostCarKm];
+  const tph = dm?.tph ?? l.tphP, cars = dm?.cars === undefined ? st.cars : dm.cars / (st.fast || st.tram || st.bus ? 1 : trainType(st.ttype).riders); // fork (dev): demand's cars carry the type's riders
+  const tt = trainType(st.ttype); // fork (dev)
+  const [train, car] = st.fast ? [r.hsRunCostTrainKm, r.hsRunCostCarKm] : [r.runCostTrainKm * tt.run, r.runCostCarKm * tt.run];
   const perKm = st.bus?.ferry ? boatRunKm(r, boatOf(st.bus)) : st.bus ? r.runCostBusKm : train + cars * car;
   let run = 0;
   PERIODS.forEach((_, i) => { run += tph[i] * (st.oneWay ? 1 : 2) * st.km * perKm * r.economy * PERIOD_HOURS[i]; });

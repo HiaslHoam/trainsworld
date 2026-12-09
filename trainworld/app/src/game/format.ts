@@ -3,6 +3,7 @@
 import { CURRENCY, isCurrency, roundTo, type CurrencySpec } from "./currency";
 import type { Level } from "./types";
 import { display } from "./ui";
+import { trainType } from "./trainTypes";
 import { language, t, tCompact, tDuration, tList, tNumber } from "../i18n";
 
 // one formatter each: `toLocaleString` makes a new one per call, 5-10 µs, which a panel of a few
@@ -299,12 +300,13 @@ export function upkeepText(m: UpkeepRates & { upkeepHsr: number; upkeepSingle: n
 }
 type Fleets = { carPrice: number; runCostTrainKm: number; runCostCarKm: number; hsCarPrice: number; hsRunCostTrainKm: number; hsRunCostCarKm: number; fleet: number; carsNeeded: number; fleetFast: number; carsNeededFast: number; fleetTram: number; tramsNeeded: number; tramPrice: number };
 /** One kind of train's car price, running costs and spare cars (T-817: high-speed or ordinary). */
-export function trainKind(m: Fleets, fast: boolean, tram = false): { carPrice: number; runCostTrainKm: number; runCostCarKm: number; spare: number } {
+export function trainKind(m: Fleets, fast: boolean, tram = false, ttype = 0): { carPrice: number; runCostTrainKm: number; runCostCarKm: number; spare: number } {
   // T-2926: a tram car's own price and fleet, the running costs of an ordinary train
   if (tram) return { carPrice: m.tramPrice, runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, spare: Math.max(0, m.fleetTram - m.tramsNeeded) };
-  return fast
-    ? { carPrice: m.hsCarPrice, runCostTrainKm: m.hsRunCostTrainKm, runCostCarKm: m.hsRunCostCarKm, spare: Math.max(0, m.fleetFast - m.carsNeededFast) }
-    : { carPrice: m.carPrice, runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, spare: Math.max(0, m.fleet - m.carsNeeded) };
+  if (fast) return { carPrice: m.hsCarPrice, runCostTrainKm: m.hsRunCostTrainKm, runCostCarKm: m.hsRunCostCarKm, spare: Math.max(0, m.fleetFast - m.carsNeededFast) };
+  // fork (dev): a train type's car price and running cost against the standard car's; the spares count in its cars
+  const tt = trainType(ttype);
+  return { carPrice: m.carPrice * tt.price, runCostTrainKm: m.runCostTrainKm * tt.run, runCostCarKm: m.runCostCarKm * tt.run, spare: Math.max(0, m.fleet - m.carsNeeded) / tt.price };
 }
 
 export const busesText = (n: number) => t("format.buses", { n });

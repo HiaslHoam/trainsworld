@@ -82,6 +82,8 @@ impl Run {
 
 #[derive(Clone, Debug, Default)]
 pub struct LineSvc {
+    /// Fork (dev): the line's train type (`Network::line_type_id`), what its cars hold is `TrainType::riders` of a car's.
+    pub ttype: u8,
     /// Alive, not broken, profiles built.
     pub ok: bool,
     /// `ok` and the stops it runs constructed with the track between (all of its plan, or the part
@@ -145,7 +147,7 @@ impl LineSvc {
     }
     /// Riders a train, bus or boat takes at crush.
     pub fn crush(&self) -> f64 {
-        if self.ferry { super::boarding::CRUSH_PER_CAR * self.boat.cars() as f64 } else if self.is_bus() { BUS_CRUSH } else { super::boarding::CRUSH_PER_CAR * self.cars.max(1) as f64 }
+        if self.ferry { super::boarding::CRUSH_PER_CAR * self.boat.cars() as f64 } else if self.is_bus() { BUS_CRUSH } else { super::boarding::CRUSH_PER_CAR * self.cars.max(1) as f64 * super::params::train_type(self.ttype).riders }
     }
     /// Riders a train, bus or boat takes at its rated load (100%, T-2186): two thirds of its crush
     /// for all three (T-2919).
@@ -1063,6 +1065,9 @@ fn build_on(net: &Network, l: u32, stops: &[u32], path: &[u32], running: bool) -
     let ways = net.way_stops(stops, path, net.line_ones(l)).unwrap_or_default();
     let min_plat = stops.iter().chain(&ways.0).chain(&ways.1).map(|&s| net.node_platform[s as usize]).min().unwrap_or(0) as f64;
     let fit = (min_plat / CAR_LEN).floor().max(1.0) as u32;
+    // fork (dev): and no more cars than the train type runs
+    let fit = match net.line_type(l).max_cars { 0 => fit, m => fit.min(m as u32 * net.line_units(l) as u32) };
+    ls.ttype = net.line_type_id(l);
     let want = net.line_cars[l as usize] as u32;
     ls.cars = if want == 0 { fit } else { want.min(fit) };
     ls.train_len = ls.cars as f64 * CAR_LEN;

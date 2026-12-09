@@ -129,6 +129,7 @@ impl Network {
             line_turn: vec![],
             line_cars: vec![],
             line_fast: vec![],
+            line_ttype: vec![],
             line_bus: vec![],
             line_ferry: vec![],
             line_group: vec![],
@@ -477,6 +478,7 @@ impl Network {
         self.line_turn.push(DEFAULT_TURNAROUND_S);
         self.line_cars.push(0);
         self.line_fast.push(false);
+        self.line_ttype.push(0);
         self.line_bus.push(None);
         self.line_ferry.push(None);
         self.line_group.push(0);
@@ -557,6 +559,7 @@ impl Network {
                 turnaround_s: self.line_turn[i],
                 cars: self.line_cars[i],
                 fast: self.line_fast[i],
+                ttype: self.line_ttype[i],
                 bus: self.line_bus[i].clone(),
                 ferry: self.line_ferry[i].clone(),
                 group: self.line_group[i],

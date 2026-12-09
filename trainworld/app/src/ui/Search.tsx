@@ -37,6 +37,14 @@ const PLACE_KIND: Record<string, string> = {
   village: "village", neighbourhood: "neighborhood", hamlet: "village",
 };
 
+/** Fork (dev): move the camera to a point at town size (a subsidy card's destination) */
+export function goToPoint(lng: number, lat: number) {
+  playerMovedCamera();
+  showRealm(realmOfPlace(lng, lat));
+  live.map?.jumpTo({ center: [lng, lat], zoom: PLACE_ZOOM.city });
+  activeCity.value = zoneAt(lng, lat);
+}
+
 /** Move the camera to a result and select it. */
 export function goTo(hit: SearchHit) {
   const map = live.map;

@@ -6,6 +6,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { applyRowGuesses } from "./stopRowGuess";
 import { nearestStation } from "../../game/places";
 import { demandAt, lineSeconds } from "../../game/clock";
+import { trainType } from "../../game/trainTypes";
+import { TrainButton } from "./TrainPanel";
 import { count, distance, duration, forecast, length, money, runCostLineFactor, speed, trainCostLine, trainKind } from "../../game/format";
 import { lineRunFactor } from "../../game/regionMoney";
 import { t as tr, tList, tNumber, tSeries } from "../../i18n";
@@ -50,7 +52,7 @@ import { LineTopSpeed } from "./LineTopSpeed";
 import { LineFare, LineMoney } from "./LineMoney";
 import type { EditOp } from "../../workers/protocol";
 import { hasUpgrade, UPGRADE, upgradeUpkeep } from "../../game/upgrades";
-import { AverageSpeed, carsBought, carsText, type Limit, rowLabel, NO_LIMITS, PastDay, Schedule, useLinePeriods, vehicleOf } from "./schedule";
+import { AverageSpeed, carsText, type Limit, rowLabel, NO_LIMITS, PastDay, Schedule, useLinePeriods, vehicleOf } from "./schedule";
 import { LineTitle, useLineTitle } from "./LineTitle";
 import { TRACK_SPECS } from "../../game/trackKinds";
 
@@ -418,7 +420,10 @@ function TrainLength({ l, st }: { l: LineInput; st: LineStats }) {
   const plats = l.stops.map((s) => stations.get(s)).filter((s) => s !== undefined);
   if (!plats.length || !st.cars) return null;
   const short = plats.reduce((a, b) => (b.length < a.length ? b : a));
-  const cap = Math.max(1, Math.floor(short.length / CAR_M));
+  const platCap = Math.max(1, Math.floor(short.length / CAR_M));
+  // fork (dev): a train type may run at most so many cars (a railbus two)
+  const tt = st.fast || st.tram || st.bus ? null : trainType(st.ttype);
+  const cap = tt?.maxCars ? Math.min(platCap, tt.maxCars * (st.double ? 2 : 1)) : platCap;
   const maxM = st.tram ? TRAM_PLATFORM.max : PLATFORM_MAX_M;
   const cars = pendingCars.value.get(l.id)?.to ?? Math.min(st.cars, cap);
   const capText = tr("lineInspector.fits", { length: length(short.length), name: short.name, cars: carsText(cap), vehicle: vehicleOf(st) });
@@ -426,19 +431,19 @@ function TrainLength({ l, st }: { l: LineInput; st: LineStats }) {
   const m = moneyState.value;
   // T-2669: a line priced off the world list says by how much
   const rf = lineRunFactor(l.num), rfText = Math.abs(rf - 1) >= 0.005 ? "\n" + runCostLineFactor(rf) : "";
-  const tip = tr("lineInspector.carry", { cars: carsText(cars), rated: tNumber(cars * RATED_PER_CAR), crush: tNumber(cars * CRUSH_PER_CAR) }) + (m ? "\n" + trainCostLine(trainKind(m, st.fast, st.tram)) + rfText : "");
+  const tip = tr("lineInspector.carry", { cars: carsText(cars), rated: tNumber(cars * RATED_PER_CAR * (tt?.riders ?? 1)), crush: tNumber(cars * CRUSH_PER_CAR * (tt?.riders ?? 1)) }) + (m ? "\n" + trainCostLine(trainKind(m, st.fast, st.tram, st.ttype)) + rfText : "");
   // T-751: a + at the cap offers to lengthen the platforms that stop it
   const step = (d: number) => {
     const r = stepLineCars(l.id, Math.min(st.cars, cap), cap, d);
     if (r === true) setWant(null);
-    else if (d > 0 && r === false && cap < maxM / CAR_M) setWant({ line: l.id, cars: cap + 1 });
+    else if (d > 0 && r === false && cap === platCap && cap < maxM / CAR_M) setWant({ line: l.id, cars: cap + 1 });
     return r;
   };
   // T-1894: a typed length past the platforms' cap goes to the cap and offers to expand them for it
   const typed = (v: number) => {
     const to = Math.max(1, Math.round(v));
     if (to !== cars) void stepLineCars(l.id, Math.min(st.cars, cap), cap, to - cars);
-    setWant(to > cap && cap < maxM / CAR_M ? { line: l.id, cars: Math.min(to, Math.floor(maxM / CAR_M)) } : null);
+    setWant(to > cap && cap === platCap && cap < maxM / CAR_M ? { line: l.id, cars: Math.min(to, Math.floor(maxM / CAR_M)) } : null);
   };
   const offer = want && want.line === l.id && want.cars > cap ? want.cars : 0;
   return (
@@ -463,7 +468,7 @@ function LongerPlatforms({ l, st, stations, cars, to, onDone }: { l: LineInput; 
   const btn = useRef<HTMLButtonElement>(null);
   const busy = useRef(false);
   const m = moneyState.value;
-  const k = m && trainKind(m, st.fast, st.tram);
+  const k = m && trainKind(m, st.fast, st.tram, st.ttype);
   const trains = fleetOf(st);
   const carsPrice = k && st.status === "running" ? Math.max(0, (to - cars) * trains - k.spare) * k.carPrice : 0;
   if (!short.length) return null;
@@ -618,31 +623,16 @@ function LineImprovements({ l, version, vehicle }: { l: LineInput; version: numb
   );
 }
 
-/** T-817: the line's kind of train, normal or high speed, and its average speed (T-1159). A
- * switch buys the line's cars of the other kind beyond that kind's spares; the cars it leaves
- * stay in the depot. */
+/** T-817: the line's train and its average speed (T-1159). Fork (dev): the train type (high speed among them) is chosen in
+ * the train panel; choosing high speed or another type switches the line's kind of train, buying its cars of the new kind
+ * beyond that kind's spares; the cars it leaves stay in the depot. */
 function TrainType({ l, st, lev }: { l: LineInput; st: LineStats; lev: number }) {
-  const m = moneyState.value;
-  const tip = (fast: boolean) => {
-    const k = m && trainKind(m, fast);
-    let t = tr(fast ? "lineInspector.fastTip" : "lineInspector.normalTip");
-    const need = fleetOf(st) * st.cars;
-    if (k && fast !== st.fast && st.status === "running" && need > 0) t += "\n" + carsBought(k, need);
-    return t;
-  };
   return (
     <ul class="rows">
-      {!st.tram && (
+      {!st.tram && !st.bus && (
         <li>
-          <span class="grow">{tr("lineInspector.trains", { vehicle: vehicleOf(st) })}</span>
-          <Segmented<boolean>
-            options={[
-              [false, <span data-tip={tip(false)}>{tr("lineInspector.normal")}</span>],
-              [true, <span data-tip={tip(true)}>{tr("lineInspector.highSpeed")}</span>],
-            ]}
-            value={pendingShown(`line:${l.num}`, "fast", st.fast)}
-            onChange={(fast) => { if (fast !== st.fast) void edit({ op: "lineFast", line: l.num, fast }); }}
-          />
+          <span class="grow">{tr("lineInspector.trainType")}</span>
+          <TrainButton l={l} st={st} />
         </li>
       )}
       {l.stops.length >= 2 && <AverageSpeed st={st} lev={lev} />}

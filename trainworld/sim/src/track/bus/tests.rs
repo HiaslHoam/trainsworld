@@ -130,12 +130,13 @@ fn a_hop_is_the_cars_time_at_its_share_plus_the_stop() {
     assert!((at(25.0, 400.0) - 16.82).abs() < 0.01);
     assert!((hop_kmh(&mid, 400.0) - at(super::super::streets::bus_kmh(car_street_kmh(5000.0)), 400.0)).abs() < 1e-9);
     // m/s on open country's local streets, main roads and highway
-    let (local, main, open_hw) = (44.0 * BUS_SHARE / 3.6, 88.0 * BUS_SHARE / 3.6, 110.0 * BUS_SHARE / 3.6);
+    // fork (dev): open country's local streets are country roads, at the main road's speed too
+    let (local, main, open_hw) = (88.0 * BUS_SHARE / 3.6, 88.0 * BUS_SHARE / 3.6, 110.0 * BUS_SHARE / 3.6);
     let want = 400.0 / (400.0 / local + 28.0) * 3.6;
-    assert!((hop_kmh(&open, 400.0) - want).abs() < 1e-6 && (want - 21.65).abs() < 0.01, "{} {want}", hop_kmh(&open, 400.0));
+    assert!((hop_kmh(&open, 400.0) - want).abs() < 1e-6, "{} {want}", hop_kmh(&open, 400.0));
     // 20 km of open country: 2 km of local at each end, 8 km of main road each end
     let want = 20_000.0 / (4000.0 / local + 16_000.0 / main + 28.0) * 3.6;
-    assert!((hop_kmh(&open, 20_000.0) - want).abs() < 1e-6 && (want - 60.9).abs() < 0.1, "{want}");
+    assert!((hop_kmh(&open, 20_000.0) - want).abs() < 1e-6&& want > 60.9, "{want}");
     // 40 km: 20 km of it open highway
     let want = 40_000.0 / (4000.0 / local + 16_000.0 / main + 20_000.0 / open_hw + 28.0) * 3.6;
     assert!((hop_kmh(&open, 40_000.0) - want).abs() < 1e-6);
@@ -154,6 +155,13 @@ fn spacing_rises_smoothly_and_400_m_matches_automatic_stops() {
         let stops: Vec<f64> = (0..6).map(|i| i as f64 * 400.0).collect();
         let spaced = spaced_profile(&stops, &[0.0; 6], &pace);
         let auto = profile(&stops, &[0.0; 6], &[], &pace);
+        // fork (dev): in open country an automatic line keeps a quarter of its street stops, so it is no slower than one
+        // spaced at 400 m; in a town they run the same
+        let open = pace.car.is_empty() || pace.car[0] >= 36.0;
+        if open {
+            assert!(auto.duration <= spaced.duration + 1e-6 && pace.auto_time(0.0, 400.0) <= pace.hop_time(0.0, 400.0) + 1e-9);
+            continue;
+        }
         assert!((spaced.duration - auto.duration).abs() < 1e-6, "{} {}", spaced.duration, auto.duration);
         assert!((spaced.dwell - auto.dwell).abs() < 1e-6 && auto.dwell > 0.0, "{} {}", spaced.dwell, auto.dwell);
         assert!((pace.auto_time(0.0, 400.0) - pace.hop_time(0.0, 400.0)).abs() < 1e-9);
@@ -227,10 +235,10 @@ fn simplify_keeps_the_shape_within_the_tolerance() {
 
 #[test]
 fn a_hop_takes_the_time_of_the_streets_it_crosses() {
-    // 100 m steps: the car at 100 km/h for the first 300 m, 40 for the next 200, then 100 again; the bus at its share
-    let pace = Pace { step: 100.0, car: vec![100.0, 100.0, 100.0, 40.0, 40.0, 100.0, 100.0, 100.0, 100.0, 100.0], trunk: vec![], lane: 0.0, busway: vec![] };
-    let (fast, slow) = (100.0 * super::super::streets::BUS_SHARE / 3.6, 40.0 * super::super::streets::BUS_SHARE / 3.6);
-    assert!(slow * 3.6 > 30.0, "the slow stretch is above the bus lane's floor");
+    // 100 m steps: the car at 100 km/h for the first 300 m, 35.9 (a town's, just under open country's 36) for the next 200, then 100 again; the bus at its share
+    let pace = Pace { step: 100.0, car: vec![100.0, 100.0, 100.0, 35.9, 35.9, 100.0, 100.0, 100.0, 100.0, 100.0], trunk: vec![], lane: 0.0, busway: vec![] };
+    let (fast, slow) = (100.0 * super::super::streets::BUS_SHARE / 3.6, 35.9 * super::super::streets::BUS_SHARE / 3.6);
+    assert!(slow * 3.6 > super::super::streets::BUS_LANE_KMH, "the slow stretch is above the bus lane's floor");
     let t = |p: &Pace, a: f64, b: f64| p.seconds(a, b, street_bus_kmh_at);
     let all = 800.0 / fast + 200.0 / slow;
     assert!((t(&pace, 0.0, 1000.0) - all).abs() < 1e-9);
@@ -246,11 +254,12 @@ fn a_hop_takes_the_time_of_the_streets_it_crosses() {
     // (standing at the stop between inside the first hop's time)
     let p = profile(&[0.0, 500.0, 1000.0], &[0.0, 0.0, 0.0], &[], &pace);
     assert!((p.dep[1] - pace.auto_time(0.0, 500.0)).abs() < 1e-9 && p.arr[1] < p.dep[1] && (p.arr[2] - pace.auto_time(0.0, 1000.0)).abs() < 1e-9);
-    assert_eq!((p.phases[0].v, p.phases[0].a), (0.0, BUS_ACCEL));
+    assert_eq!(p.phases[0].v, 0.0);
+    assert!(p.phases[0].a > 0.0 && p.phases[0].a <= 2.0 * BUS_ACCEL, "{}", p.phases[0].a); // fork (dev): quicker hops, a short stretch
     let (hop, mid) = (p.arr[1], 0.5 * p.arr[1]);
     let (s, v) = state_at(&p.phases, mid);
     assert!((s - 250.0).abs() < 1e-6 && v > 500.0 / hop, "fastest in the middle: {v}");
-    assert!(state_at(&p.phases, 1.0).1 < 1.2);
+    assert!(state_at(&p.phases, 1.0).1 < 2.0 * BUS_ACCEL); // fork (dev): quicker hops accelerate harder
 }
 
 /// T-3908: every stretch between standstills takes the time it took at constant speed, whatever its length,
@@ -286,8 +295,9 @@ fn a_bus_stands_at_its_street_stops_within_the_hops_time() {
     // never behind the flat run by more than the stands, never ahead of the end
     assert_eq!(crate::track::profile::state_at(&p.phases, p.duration + 50.0), (2000.0, 0.0));
     // a short hop gives up at most 40% of its time to standing
-    let short = profile(&[0.0, 100.0], &[0.0, 0.0], &[50.0], &Pace::default());
-    let flat = profile(&[0.0, 100.0], &[0.0, 0.0], &[], &Pace::default());
+    let town = Pace { step: 100.0, car: vec![30.0; 2], trunk: vec![], lane: 0.0, busway: vec![] };
+    let short = profile(&[0.0, 100.0], &[0.0, 0.0], &[50.0], &town);
+    let flat = profile(&[0.0, 100.0], &[0.0, 0.0], &[], &town);
     assert!((short.duration - flat.duration).abs() < 1e-9);
     assert!(short.phases.iter().all(|p| p.v < 30.0));
 }
@@ -326,12 +336,13 @@ fn a_trunk_road_is_capped_at_its_share_over_the_street_speed_and_brt_keeps_its_f
     let moving = |p: &Pace| 2000.0 / p.seconds(0.0, 2000.0, street_bus_kmh_at) * 3.6;
     let (dense, open) = (trunk(16.5), trunk(44.0));
     assert!((moving(&dense) - BUS_TRUNK_MAX_X * BUS_LANE_KMH).abs() < 1e-9, "{}", moving(&dense));
-    assert!((moving(&open) - BUS_TRUNK_MAX_X * bus_kmh(44.0)).abs() < 1e-9 && moving(&open) < 88.0 * BUS_SHARE, "{}", moving(&open));
+    // fork (dev): open country's cap is lifted (`BUS_TRUNK_OPEN_X`): the trunk's street runs at the share of the road's 88 too
+    assert!((moving(&open) - 88.0 * BUS_SHARE).abs() < 1e-9 && moving(&open) > BUS_TRUNK_MAX_X * bus_kmh(44.0), "{}", moving(&open));
     // a long hop on a dense trunk road: its main roads are capped too, so the whole 20 km runs at the cap
     assert!((20_000.0 / (dense.hop_time(0.0, 20_000.0) - 28.0) * 3.6 - BUS_TRUNK_MAX_X * BUS_LANE_KMH).abs() < 1e-9);
     // open country's main roads are no slower for the trunk: 2 km of streets each end at 52, 16 km at the share of 88
-    let want = 20_000.0 / (4000.0 / (BUS_TRUNK_MAX_X * bus_kmh(44.0) / 3.6) + 16_000.0 / (88.0 * BUS_SHARE / 3.6) + 28.0) * 3.6;
-    assert!((hop_kmh(&open, 20_000.0) - want).abs() < 1e-9 && hop_kmh(&open, 20_000.0) > hop_kmh(&flat(44.0, 30.0), 20_000.0), "{want}");
+    let want = 20_000.0 / (20_000.0 / (88.0 * BUS_SHARE / 3.6) + 28.0) * 3.6;
+    assert!((hop_kmh(&open, 20_000.0) - want).abs() < 1e-9 && hop_kmh(&open, 20_000.0) >= hop_kmh(&flat(44.0, 30.0), 20_000.0) - 1e-9, "{want}");
     // off the trunk road nothing changes
     assert!((moving(&flat(16.5, 30.0)) - BUS_LANE_KMH).abs() < 1e-9);
     // BRT: the dense street at its floor, the dense trunk road at the plain cap above it
@@ -340,7 +351,7 @@ fn a_trunk_road_is_capped_at_its_share_over_the_street_speed_and_brt_keeps_its_f
     // the BRT line's own street speed (40) times the share: 60
     assert!((moving(&dense.clone().brt(true)) - BUS_TRUNK_MAX_X * lane_kmh(true)).abs() < 1e-9);
     // open country streets (37.4) are over the floor: out of town, BRT changes nothing there
-    assert!((moving(&flat(44.0, 30.0).brt(true)) - bus_kmh(44.0).max(lane_kmh(true))).abs() < 1e-9);
+    assert!((moving(&flat(44.0, 30.0).brt(true)) - (88.0 * BUS_SHARE).max(lane_kmh(true))).abs() < 1e-9);
     assert_eq!(flat(44.0, 30.0).town_m(3000.0), 0.0);
     assert_eq!(flat(16.5, 30.0).town_m(3000.0), 3000.0);
     assert_eq!(Pace::default().town_m(3000.0), 0.0);

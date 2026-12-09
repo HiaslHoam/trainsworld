@@ -13,7 +13,8 @@ import { moneyState } from "../game/money";
 import type { BubbleScheme } from "../game/palette";
 import { DETAIL_RANGE } from "../map/demandOverlay";
 import { TILE_CACHE_MAX, TILE_CACHE_MIN, TILE_CACHE_STEP, tileCacheSize } from "../map/tileCache";
-import { makeSandbox, saveGuide, saveSlotsState } from "../workers/clockClient";
+import { makeSandbox, postEconomy, saveGuide, saveSlotsState } from "../workers/clockClient";
+import { ECONOMY_CHOICES } from "../game/economyChoices";
 import { coopRole } from "../game/coop";
 import { mobileDevice } from "../workers/deviceMemory";
 import { Check, Icon, LevelToggles, Segmented, ShapePicker, Stepper } from "./widgets";
@@ -385,6 +386,16 @@ function GameMode() {
           yes: t("settingsTab.sandboxSwitch"), no: t("settingsTab.sandboxStay"), run: makeSandbox,
         })}>{t("settingsTab.sandboxSwitch")}</button>}
       </div>
+      {!sandbox && coopRole.value !== "guest" && (
+        <div class="game-mode" data-tip={t("economy.tip")}>
+          <span>{t("economy.label")}</span>
+          <label class="purpose-filter">
+            <select aria-label={t("economy.label")} value={m.economy} onChange={(e) => postEconomy(Number((e.target as HTMLSelectElement).value))}>
+              {[...new Set([...ECONOMY_CHOICES, m.economy])].sort((a, b) => b - a).map((n) => <option value={n}>{t("economy.option", { n })}</option>)}
+            </select>
+          </label>
+        </div>
+      )}
       {!sandbox && (
         <div class="game-mode">
           <span>{t("settingsTab.tutorial")}</span>

@@ -922,7 +922,22 @@ impl Pace {
     /// Seconds for road metres `a` to `b` on automatic stops: all local streets, a stop every
     /// `STREET_STOP_M`, each on a busway costing `BUSWAY_STOP_EXTRA_S` more (T-3378).
     pub fn auto_time(&self, a: f64, b: f64) -> f64 {
-        self.seconds(a, b, street_bus_kmh_at) + (BUS_STOP_S * (b - a).max(0.0) + BUSWAY_STOP_EXTRA_S * self.busway_m(a, b)) / STREET_STOP_M
+        self.seconds(a, b, street_bus_kmh_at) + (BUS_STOP_S * self.stop_m(a, b) + BUSWAY_STOP_EXTRA_S * self.busway_m(a, b)) / STREET_STOP_M
+    }
+    /// Fork (dev): the road metres from `a` to `b` that count for street stops: all in a town, `OPEN_STOP_SHARE` in open country.
+    fn stop_m(&self, a: f64, b: f64) -> f64 {
+        let d = (b - a).max(0.0);
+        if d == 0.0 {
+            return 0.0;
+        }
+        let keep = |car: f64| 1.0 - (1.0 - OPEN_STOP_SHARE) * open_share(car);
+        if self.car.is_empty() || self.step <= 0.0 {
+            return d * keep(CAR_TOWN_KMH);
+        }
+        let last = self.car.len() - 1;
+        let (i0, i1) = (((a / self.step).floor().max(0.0) as usize).min(last), ((b / self.step).floor().max(0.0) as usize).min(last));
+        // a busway keeps its stops, as BRT stations stand every 400 m wherever it runs
+        (i0..=i1).map(|i| (b.min((i + 1) as f64 * self.step) - a.max(i as f64 * self.step)).max(0.0) * if self.on_busway(i) { 1.0 } else { keep(self.car[i]) }).sum()
     }
     /// Seconds for a hop between two stops `a` and `b` road metres along: the car's model over the
     /// hop, local streets at each end, then main roads, then open highway, plus one stop (`BUSWAY_STOP_EXTRA_S` more
@@ -952,8 +967,25 @@ pub fn road_speeds() -> [f64; 3] {
 
 /// A bus's moving speed on local streets where the car's run at `car`, on a line whose floor is `lane`.
 fn street_bus_kmh_at(car: f64, trunk: bool, lane: f64) -> f64 {
-    if trunk { bus_trunk_kmh(car, car, lane) } else { bus_kmh_at(car, lane) }
+    if trunk { bus_trunk_kmh(car, car, lane) } else { bus_kmh_at(open_car_kmh(car), lane) }
 }
+
+/// Fork (dev): the street speed below which a place is a town and above which it is open country (km/h), the car's local
+/// streets running at `CAR_TOWN_KMH` where nothing is built.
+const OPEN_FROM_KMH: f64 = 36.0;
+/// Fork (dev): how far a place is open country, 0 in a town to 1 in the open (`OPEN_FROM_KMH` to `CAR_TOWN_KMH`).
+fn open_share(car: f64) -> f64 {
+    ((car - OPEN_FROM_KMH) / (CAR_TOWN_KMH - OPEN_FROM_KMH)).clamp(0.0, 1.0)
+}
+/// Fork (dev): the car's speed on a road through open country: its local street speed in a town, the main road's (88) in the
+/// open, between them as the place thins. A road between towns is a country road, not a street: the bus no longer crawls
+/// at the street's 37 km/h from one village to the next.
+fn open_car_kmh(car: f64) -> f64 {
+    car + open_share(car) * (car_main_kmh(car.min(CAR_TOWN_KMH)) - car).max(0.0)
+}
+/// Fork (dev): how much of an automatic line's street stops a place keeps: all in a town, a quarter in open country, where
+/// a stop every 400 m is a stand in a field.
+const OPEN_STOP_SHARE: f64 = 0.25;
 
 /// And on main roads, at the same place.
 fn main_bus_kmh_at(car: f64, trunk: bool, lane: f64) -> f64 {

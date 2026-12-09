@@ -245,7 +245,7 @@ fn line_money(w: &TrackWorld, run_factor: &[f64], slot_hours: &[f64; SLOTS], l: 
     put(s.runs[0].len.to_bits());
     put(run_factor.get(l).copied().unwrap_or(1.0).to_bits());
     if l < n.line_count() {
-        put(n.line_ok(l as u32) as u64 | (fleet_kind(n, l) as u64) << 1);
+        put(n.line_ok(l as u32) as u64 | (fleet_kind(n, l) as u64) << 1 | (n.line_type_id(l as u32) as u64) << 8);
         let t = n.trains_of(l);
         put(t.is_some() as u64);
         for x in t.unwrap_or_default() {

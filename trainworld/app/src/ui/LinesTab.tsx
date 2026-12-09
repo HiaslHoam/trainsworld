@@ -163,12 +163,18 @@ function VisToggle({ ids, group }: { ids: string[]; group?: boolean }) {
  * it is over and which part of it. */
 interface Drag { id: string; x0: number; y0: number; x: number; y: number; on: boolean; over: string | null; part: "before" | "on" | "after" }
 
-function TotalToday() {
+/** The riders of the past 24 hours: the whole game's, and (fork, dev) with a place's lines listed, that place's
+ * as well, so a region's daily total can be read off. `scope` is the lines listed and `region` the place's name,
+ * null when the world is. */
+function TotalToday({ scope, region }: { scope: readonly LineInput[]; region: string | null }) {
   const tod = today.value;
   if (!tod.size) return null;
   let n = 0;
   for (const d of tod.values()) n += d.riders;
-  return <span class="muted">{t("linesTab.ridersToday", { count: count(n) })}</span>;
+  if (region === null) return <span class="muted">{t("linesTab.ridersToday", { count: count(n) })}</span>;
+  let r = 0;
+  for (const l of scope) r += tod.get(l.id)?.riders ?? 0;
+  return <span class="muted">{t("linesTab.ridersRegion", { region, count: count(r), world: count(n) })}</span>;
 }
 
 export function LinesTab() {
@@ -625,7 +631,7 @@ export function LinesTab() {
         </div>
       )}
       <div class="pane-foot">
-        <TotalToday />
+        <TotalToday scope={sc.lines} region={sc.zone === null ? null : tPlace(sc.zone, cityById(sc.zone).name)} />
       </div>
     </>
   );

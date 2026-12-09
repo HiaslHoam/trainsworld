@@ -130,7 +130,7 @@ export function stretchMoneyOf(w: WorldView, t: MoneyTerms, dv: DemandView, shap
       if (back) placedBack.set(l.id, back);
       if (!lineFiguresIn(dv, l.id, n)) dark.add(l.id);
       // running trains by length along the path
-      const k = trainKind(m, st.fast, st.tram);
+      const k = trainKind(m, st.fast, st.tram, st.ttype);
       // T-2669: at its countries' prices
       const runDay = (k.runCostTrainKm + st.cars * k.runCostCarKm) * E * (weight.get(l.id) ?? 0) * (st.oneWay ? 1 : 2) * st.km * lineRunFactor(l.num);
       // the way back on track of its own takes half

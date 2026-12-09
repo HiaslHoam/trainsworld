@@ -222,6 +222,7 @@ export type EditOp =
   /** a line's train length in cars, 0 for the most its shortest platform fits (T-733) */
   | { op: "lineCars"; line: number; cars: number }
   | { op: "lineFast"; line: number; fast: boolean }
+  | { op: "lineType"; line: number; ttype: number; double: boolean; /** the whole train's cars, set after the type */ cars?: number } // fork (dev): a rail line's train type
   | { op: "lineOneWay"; line: number; oneWay: boolean }
   /** T-3333: run the line's trains on both pairs of quad track, or on one */
   | { op: "linePairs"; line: number; on: boolean }
@@ -402,6 +403,8 @@ export type ToClock =
   | { kind: "subsidy"; op: "accept"; id: string; day: number; grant: number; fine: number; deadline: number }
   | { kind: "subsidy"; op: "decline" | "done" | "fail"; id: string; day: number }
   | { kind: "subsidy"; op: "pay"; id: string; day: number; amount: number }
+  /** Fork (dev): the economy scale (1 to 100) from Settings; the game's fares, running costs and upkeep follow it from now on */
+  | { kind: "economy"; value: number }
   /** T-706: notes chosen for lines that had none; kept from the first time */
   | { kind: "lineNotes"; notes: Record<string, [number, string]> }
   /** T-531: how edit `seq`'s charge divides between regions */
@@ -729,6 +732,10 @@ export interface ClockLine {
   stopS: [number[], number[]];
   /** high-speed trains (T-817) */
   fast: boolean;
+  /** fork (dev): the train type of an ordinary rail line (`TRAIN_TYPES` index) */
+  ttype: number;
+  /** fork (dev): two units coupled as one train */
+  double: boolean;
   /** a line on tram track (T-2926) */
   tram: boolean;
   /** its share of the upkeep of the track and stations it uses, US$M a game day (T-867) */

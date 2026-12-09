@@ -83,7 +83,21 @@ impl Network {
     /// A line's trains' top speed, m/s: high-speed trains or ordinary ones (T-817), trams at the tram
     /// track's 75 km/h wherever they run (T-3889).
     pub fn line_top(&self, l: u32) -> f64 {
-        if self.line_fast[l as usize] { V_HSR } else if self.line_tram(l) { TrackKind::Tram.v_cap() } else { V_TOP }
+        if self.line_fast[l as usize] { V_HSR } else if self.line_tram(l) { TrackKind::Tram.v_cap() } else { V_TOP.min(self.line_type(l).v_kmh / 3.6) }
+    }
+    /// Fork (dev): a line's train type: the standard train for a bus, ferry, tram or high-speed line.
+    pub fn line_type(&self, l: u32) -> &'static crate::track::params::TrainType {
+        crate::track::params::train_type(self.line_type_id(l))
+    }
+    /// Fork (dev): the index of `line_type` (0 for a line that has no train types).
+    pub fn line_type_id(&self, l: u32) -> u8 {
+        let i = l as usize;
+        if self.line_fast[i] || self.line_bus[i].is_some() || self.line_ferry[i].is_some() || self.line_tram(l) { 0 } else { self.line_ttype[i] & 0x0F }
+    }
+    /// Fork (dev): how many units run coupled as one train (1, or 2 in double traction; bit 4 of `line_ttype`).
+    pub fn line_units(&self, l: u32) -> u8 {
+        let i = l as usize;
+        if self.line_ttype[i] & 0x10 != 0 && !(self.line_fast[i] || self.line_bus[i].is_some() || self.line_ferry[i].is_some() || self.line_tram(l)) { 2 } else { 1 }
     }
     /// A line's trains' top speed under the player's limit for the line (T-2987), m/s.
     pub fn line_run_top(&self, l: u32) -> f64 {
@@ -323,6 +337,7 @@ impl Network {
                 self.line_turn[i] = d.turnaround_s;
                 self.line_cars[i] = d.cars;
                 self.line_fast[i] = d.fast;
+                self.line_ttype[i] = d.ttype;
                 self.line_hand[i] = d.hand && d.bus.is_none() && d.ferry.is_none();
                 self.line_ones[i] = if d.bus.is_some() || d.ferry.is_some() { vec![] } else { d.ones.iter().copied().filter(|x| d.stops.contains(&x.0)).collect() };
                 self.line_only[i] = if d.bus.is_some() || d.ferry.is_some() { vec![] } else { d.only.iter().copied().filter(|x| matches!(x.1, BOARD_ONLY | ALIGHT_ONLY) && d.stops.contains(&x.0)).collect() };

@@ -307,7 +307,10 @@ fn cars_needed_with(w: &TrackWorld, most: &mut lines::Limits) -> [u32; FLEETS] {
     for (i, l) in w.svc.lines.iter().enumerate() {
         if l.running {
             let rest = weekend[i];
-            out[fleet_kind(&w.net, i)] += l.trains.iter().copied().max().unwrap_or(0).max(rest) * l.cars;
+            // fork (dev): counted in standard cars, a dearer train type's cars as its price multiple of them
+            let cars = l.trains.iter().copied().max().unwrap_or(0).max(rest) * l.cars;
+            let price = if i < w.net.line_count() { w.net.line_type(i as u32).price } else { 1.0 };
+            out[fleet_kind(&w.net, i)] += if price == 1.0 { cars } else { (cars as f64 * price).ceil() as u32 };
         }
     }
     out
@@ -332,7 +335,7 @@ const CAR_PRICES: [f64; FLEETS] = [CAR_PRICE, HS_CAR_PRICE, BUS_PRICE, BOAT_PRIC
 /// nothing on top of their track (T-867).
 fn edge_upkeep(n: &Network, e: usize) -> Option<f64> {
     (n.edge_alive[e] && n.edge_built[e] && !n.edge_crossover[e])
-        .then(|| n.edge_len[e] / 1000.0 * edge_upkeep_km(n, e) * super::cost::track_factor(n.edge_tracks[e], n.edge_kind[e]) * ECONOMY / 1e6)
+        .then(|| n.edge_len[e] / 1000.0 * edge_upkeep_km(n, e) * super::cost::track_factor(n.edge_tracks[e], n.edge_kind[e]) * economy() / 1e6)
 }
 /// An edge's upkeep rate a route-km, real US$ (T-1931): the dearest structure between its lowest and
 /// highest level. The app reads the same two levels from `edges_info`, so its figures match
@@ -351,7 +354,7 @@ fn upkept_port(n: &Network, i: usize) -> bool {
     n.node_alive[i] && n.node_platform[i] > 0 && n.node_built[i] && n.node_berth[i].is_some()
 }
 fn port_upkeep() -> f64 {
-    UPKEEP_PORT * ECONOMY / 1e6
+    UPKEEP_PORT * economy() / 1e6
 }
 /// A constructed bus route's upkeep a game day, US$M, a BRT one's lanes included (T-3907); None for a
 /// planned one (T-1464). `lanes`: each line's part of the lanes' upkeep, road metres (`Network::brt_upkeep_m`).
@@ -363,15 +366,15 @@ fn bus_upkeep_with(n: &Network, l: u32, road: f64, lanes: &[f64]) -> Option<f64>
     n.line_bus.get(l as usize)?.as_ref().filter(|r| r.built && n.line_ok(l)).map(|_| {
         // T-3907: a BRT route's road in town at street tram track's rate; T-3378: a lane two lines share, half each
         let town = lanes.get(l as usize).copied().unwrap_or(0.0);
-        ((road - town) * UPKEEP_BUS_KM + town * UPKEEP_BRT_KM) / 1000.0 * ECONOMY / 1e6
+        ((road - town) * UPKEEP_BUS_KM + town * UPKEEP_BRT_KM) / 1000.0 * economy() / 1e6
     })
 }
 fn station_upkeep(n: &Network, i: usize) -> f64 {
     if n.node_road[i].is_some() {
-        return UPKEEP_BRT_STATION * ECONOMY / 1e6;
+        return UPKEEP_BRT_STATION * economy() / 1e6;
     }
     let share = if n.one_platform(i as u32) { UPKEEP_ONE_PLATFORM_SHARE } else { 1.0 };
-    n.node_kind(i as u32).spec().station_upkeep.unwrap_or_else(|| super::cost::station_upkeep(n.node_level[i]) * share) * ECONOMY / 1e6
+    n.node_kind(i as u32).spec().station_upkeep.unwrap_or_else(|| super::cost::station_upkeep(n.node_level[i]) * share) * economy() / 1e6
 }
 
 fn pis_from(flat: &[f64]) -> Vec<Pi> {
