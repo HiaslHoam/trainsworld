@@ -320,7 +320,7 @@ export function moneyState(): MoneyState {
   dayEntry(ledgerDay(moneyNow()));
   hourEntry(Math.floor(moneyNow() / 3600));
   // T-4291: every fleet's need in one call (each alone works out every line's weekends)
-  const [carsNeeded, carsNeededFast, busesNeeded, boatsNeeded, tramsNeeded, boatsNeededSmall, boatsNeededLarge] = a.fleet_needed();
+  const [carsNeeded, carsNeededFast, busesNeeded, boatsNeeded, tramsNeeded, boatsNeededSmall, boatsNeededLarge, minibusesNeeded, midibusesNeeded] = a.fleet_needed();
   return {
     cash: a.cash(),
     dayShift,
@@ -333,6 +333,10 @@ export function moneyState(): MoneyState {
     fleetFast: a.fleet_fast(),
     carsNeededFast,
     fleetBus: a.fleet_bus(),
+    fleetMini: a.fleet_minibus(),
+    minibusesNeeded,
+    fleetMidi: a.fleet_midibus(),
+    midibusesNeeded,
     busesNeeded,
     fleetFerry: a.fleet_ferry(),
     boatsNeeded,

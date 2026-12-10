@@ -66,8 +66,8 @@ addEventListener("unhandledrejection", (e) => {
 
 /** `m`: the network and counts kept after the last edit, for a model that has stopped (a download still works) */
 function header(m: typeof kept = null): SaveHeader {
-  const fleetBus = m ? m.fleetBus : api!.fleet_bus(), fleetFerry = m ? m.fleetFerry : api!.fleet_ferry(), fleetFerrySmall = m ? m.fleetFerrySmall : api!.fleet_ferry_small(), fleetFerryLarge = m ? m.fleetFerryLarge : api!.fleet_ferry_large(), fleetTram = m ? m.fleetTram : api!.fleet_tram();
-  return { game: "anitabuilder", format: SAVE_FORMAT, level: TrackApi.save_level(), city, region: WORLD_ID, cities: CITIES.map(c => c.id), clock: gameNow(), cash: m?.cash ?? api!.cash(), ...loanToSave(loan), fleet: m?.fleet ?? api!.fleet(), fleetFast: m?.fleetFast ?? api!.fleet_fast(), ...(fleetBus ? { fleetBus } : {}), ...(fleetFerry ? { fleetFerry } : {}), ...(fleetFerrySmall ? { fleetFerrySmall } : {}), ...(fleetFerryLarge ? { fleetFerryLarge } : {}), ...(fleetTram ? { fleetTram } : {}), fares: { ...fares }, ledger: ledger.map(rounded), hours: hourLedger.map(rounded), regions: savedRegions(rounded), ...(lineDays.size ? { lineDays: savedLineDays(true) } : {}), stars: Object.fromEntries(stars), goals: Object.fromEntries(goals), notes: Object.fromEntries(lineNotes), ...savedShapes(), ...savedHidden(), ...(diagramCities.length ? { schematic: [...diagramCities] } : {}), mode, start: startZone, ...(dayPinned ? { dayShift } : {}), opened: opened && [...opened], ...(demandFine ? { demandFine } : {}), ...(demandBuilt?.length ? { demandBuilt } : {}), newCars: newLineCars, ...(Object.keys(newLineHeadway).length ? { newHeadway: newLineHeadway } : {}), ...(newLineWeekendShare !== null ? { newWeekendShare: newLineWeekendShare } : {}), ...(guide ? { guide } : {}), ...(achievements ? { achievements: Object.fromEntries(achievements) } : {}), ...(Object.keys(subsidies).length ? { subsidies: Object.fromEntries(Object.entries(subsidies).map(([k, v]) => [k, { ...v }])) } : {}), ...(home ? { home } : {}), ...(copyOf ? { copy: copyOf } : {}), ...(economyScale !== 100 ? { economy: economyScale } : {}), ...(modded ? { modded } : {}) };
+  const fleetBus = m ? m.fleetBus : api!.fleet_bus(), fleetFerry = m ? m.fleetFerry : api!.fleet_ferry(), fleetFerrySmall = m ? m.fleetFerrySmall : api!.fleet_ferry_small(), fleetFerryLarge = m ? m.fleetFerryLarge : api!.fleet_ferry_large(), fleetTram = m ? m.fleetTram : api!.fleet_tram(), fleetMini = m ? m.fleetMini : api!.fleet_minibus(), fleetMidi = m ? m.fleetMidi : api!.fleet_midibus();
+  return { game: "anitabuilder", format: SAVE_FORMAT, level: TrackApi.save_level(), city, region: WORLD_ID, cities: CITIES.map(c => c.id), clock: gameNow(), cash: m?.cash ?? api!.cash(), ...loanToSave(loan), fleet: m?.fleet ?? api!.fleet(), fleetFast: m?.fleetFast ?? api!.fleet_fast(), ...(fleetBus ? { fleetBus } : {}), ...(fleetMini ? { fleetMini } : {}), ...(fleetMidi ? { fleetMidi } : {}), ...(fleetFerry ? { fleetFerry } : {}), ...(fleetFerrySmall ? { fleetFerrySmall } : {}), ...(fleetFerryLarge ? { fleetFerryLarge } : {}), ...(fleetTram ? { fleetTram } : {}), fares: { ...fares }, ledger: ledger.map(rounded), hours: hourLedger.map(rounded), regions: savedRegions(rounded), ...(lineDays.size ? { lineDays: savedLineDays(true) } : {}), stars: Object.fromEntries(stars), goals: Object.fromEntries(goals), notes: Object.fromEntries(lineNotes), ...savedShapes(), ...savedHidden(), ...(diagramCities.length ? { schematic: [...diagramCities] } : {}), mode, start: startZone, ...(dayPinned ? { dayShift } : {}), opened: opened && [...opened], ...(demandFine ? { demandFine } : {}), ...(demandBuilt?.length ? { demandBuilt } : {}), newCars: newLineCars, ...(Object.keys(newLineHeadway).length ? { newHeadway: newLineHeadway } : {}), ...(newLineWeekendShare !== null ? { newWeekendShare: newLineWeekendShare } : {}), ...(guide ? { guide } : {}), ...(achievements ? { achievements: Object.fromEntries(achievements) } : {}), ...(Object.keys(subsidies).length ? { subsidies: Object.fromEntries(Object.entries(subsidies).map(([k, v]) => [k, { ...v }])) } : {}), ...(home ? { home } : {}), ...(copyOf ? { copy: copyOf } : {}), ...(economyScale !== 100 ? { economy: economyScale } : {}), ...(modded ? { modded } : {}) };
 }
 
 /** The game as file bytes. The network and header are taken at once, before anything awaits. */
@@ -347,6 +347,8 @@ async function openSave(bytes: Uint8Array, from: "autosave" | "file" | "new", fr
   api!.set_fleet(h.fleet ?? 0);
   api!.set_fleet_fast(h.fleetFast ?? 0);
   api!.set_fleet_bus(h.fleetBus ?? 0);
+  api!.set_fleet_minibus(h.fleetMini ?? 0);
+  api!.set_fleet_midibus(h.fleetMidi ?? 0);
   api!.set_fleet_ferry(h.fleetFerry ?? 0);
   api!.set_fleet_ferry_small(h.fleetFerrySmall ?? 0);
   api!.set_fleet_ferry_large(h.fleetFerryLarge ?? 0);
@@ -430,6 +432,8 @@ async function newGame(spec?: NewGameSpec) {
   api!.set_fleet(0);
   api!.set_fleet_fast(0);
   api!.set_fleet_bus(0);
+  api!.set_fleet_minibus(0);
+  api!.set_fleet_midibus(0);
   api!.set_fleet_ferry(0);
   api!.set_fleet_tram(0);
   putLedger([]);
@@ -1119,7 +1123,7 @@ async function handleMessage(msg: ToClock) {
       // T-3758: a line's fare mode changes no train's run, yet demand reads it; T-3892: nor need a boat size (its riders, fares);
       // T-3915: nor BRT on a route with no road in town (its fares); T-3944: which a Construct turns on
       const brtOn = (op.op === "constructLine" || op.op === "constructAll" || op.op === "construct") && charge > 0;
-      if (demand.length || op.op === "undo" || op.op === "redo" || op.op === "separate" || op.op === "lineFareDist" || op.op === "ferryBoat" || op.op === "busBrt" || brtOn || stationsKey() !== snapStations) scheduleSnapshot();
+      if (demand.length || op.op === "undo" || op.op === "redo" || op.op === "separate" || op.op === "lineFareDist" || op.op === "ferryBoat" || op.op === "busBrt" || op.op === "busSize" || brtOn || stationsKey() !== snapStations) scheduleSnapshot();
       if (!answered) { answered = true; answer(); }
       keep();
       // Paid for something: keep it (T-029, autosave on construct).

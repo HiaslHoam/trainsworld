@@ -57,6 +57,20 @@ impl TrackApi {
     pub fn buses_needed(&self) -> u32 {
         cars_needed(&self.w)[2]
     }
+    /// Fork (dev): minibuses owned.
+    pub fn fleet_minibus(&self) -> u32 {
+        self.fleet[7]
+    }
+    pub fn set_fleet_minibus(&mut self, buses: u32) {
+        self.fleet[7] = buses;
+    }
+    /// Fork (dev): midibuses owned.
+    pub fn fleet_midibus(&self) -> u32 {
+        self.fleet[8]
+    }
+    pub fn set_fleet_midibus(&mut self, buses: u32) {
+        self.fleet[8] = buses;
+    }
     /// Boats owned (T-2193).
     pub fn fleet_ferry(&self) -> u32 {
         self.fleet[3]
@@ -164,6 +178,8 @@ impl TrackApi {
             BRT_COST_PER_KM, UPKEEP_BRT_KM, crate::track::streets::lane_kmh(true),
             // T-3922: the upkeep a game day of what is bought on a station over its price
             crate::track::upgrades::UPKEEP_SHARE,
+            // fork (dev): a minibus's price US$M and running cost per bus-km US$
+            MINIBUS_PRICE, RUN_COST_MINIBUS_KM, MIDIBUS_PRICE, RUN_COST_MIDIBUS_KM,
         ]
     }
     /// Running cost of the running lines per hour at a demand level, US$M: trains an hour in each
@@ -360,7 +376,7 @@ pub(super) fn running_cost_with(world: &TrackWorld, run_factor: &[f64], row: usi
         }
         let ordinary = train_km[0] * RUN_COST_TRAIN_KM + car_km[0] * RUN_COST_CAR_KM;
         let fast = train_km[1] * HS_RUN_COST_TRAIN_KM + car_km[1] * HS_RUN_COST_CAR_KM;
-        let bus = train_km[2] * RUN_COST_BUS_KM;
+        let bus = train_km[2] * RUN_COST_BUS_KM + train_km[7] * RUN_COST_MINIBUS_KM + train_km[8] * RUN_COST_MIDIBUS_KM;
         let boats = train_km[3] * RUN_COST_BOAT_KM + train_km[5] * SMALL_RUN_COST_BOAT_KM + train_km[6] * LARGE_RUN_COST_BOAT_KM;
         let tram = &TrackKind::Tram.spec().car;
         let trams = train_km[4] * tram.run_train_km + car_km[4] * tram.run_car_km;
@@ -455,6 +471,18 @@ impl TrackApi {
     /// Fork (dev): a line's train type (index into `TRAIN_TYPES`, 0 for lines without types).
     pub fn line_ttype(&self, line: u32) -> u8 {
         if self.w.net.line_ok(line) { self.w.net.line_type_id(line) } else { 0 }
+    }
+    /// Fork (dev): a bus line's vehicle: 0 a bus, 1 a minibus, 2 a midibus.
+    pub fn bus_size(&self, line: u32) -> u8 {
+        if self.w.net.line_ok(line) { self.w.net.line_bus_size(line) } else { 0 }
+    }
+    /// Fork (dev): a bus line's vehicles, minibuses (true) or buses; the vehicles it needs are bought from the fleet
+    /// of that kind, the others stay as spares, as when a train line goes high-speed.
+    pub fn set_bus_size(&mut self, id: u32, size: u8) -> u32 {
+        let Some(mut d) = self.w.net.line_data(id) else { return self.refuse(Issue::NoSuchLine { line: id }) };
+        if d.bus.is_none() || d.ferry.is_some() { return self.refuse(Issue::NoSuchLine { line: id }) }
+        d.ttype = if size == crate::track::params::MINIBUS_TYPE || size == crate::track::params::MIDIBUS_TYPE { size } else { 0 };
+        self.run(Op::Line { id, data: Some(d) })
     }
     /// Fork (dev): whether a line's trains run in double traction (two units coupled).
     pub fn line_double(&self, line: u32) -> bool {
@@ -578,8 +606,8 @@ impl TrackApi {
                 rows.extend([5.0, 0.0, 0.0, 0.0, 0.0, (buy[0] + buy[1]) as f64, cost]);
             }
             // T-1464: buses, kind 11
-            if buy[2] > 0 {
-                rows.extend([11.0, 0.0, 0.0, 0.0, 0.0, buy[2] as f64, buy[2] as f64 * CAR_PRICES[2]]);
+            if buy[2] + buy[7] + buy[8] > 0 {
+                rows.extend([11.0, 0.0, 0.0, 0.0, 0.0, (buy[2] + buy[7] + buy[8]) as f64, buy[2] as f64 * CAR_PRICES[2] + buy[7] as f64 * CAR_PRICES[7] + buy[8] as f64 * CAR_PRICES[8]]);
             }
             // T-2926: tram sections, kind 15 (14 is the ferry routes' metres, net.rs)
             if buy[4] > 0 {

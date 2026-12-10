@@ -12,6 +12,7 @@ import { liveMoney, moneyState, stationCity } from "../../game/money";
 import { boatOf } from "../../game/boats";
 import { busStopsById, edit, setLineFare, stationsById, world } from "../../game/world";
 import { shown as pendingShown } from "../../game/pending";
+import { upkeepToday } from "../../game/today";
 import type { LineInput } from "../../game/types";
 import { t, tNumber, tRich } from "../../i18n";
 import { barTop, FareCostBars, type BarCol } from "../MoneyHistory";
@@ -88,12 +89,15 @@ export function LineMoney({ num }: { num: number }) {
   for (let i = 0; i + 2 < v.length; i += 3) if (v[i] >= first && v[i] < today) byDay.set(v[i], [v[i + 1], v[i + 2]]);
   if (!byDay.size) return null;
   const usd = (x: number) => money(x * 1e6);
+  // the line's share of upkeep a day as it stands now (not kept per day), US$M
+  const w = world.value, line = w?.save.lines.find((l) => l.num === num), lst = line && w?.lineStats[line.id];
+  const upkeep = line && lst ? upkeepToday(line, lst) / 1e6 : 0;
   // every day from the line's first kept one, a day it did not run an empty column
   const from = Math.min(...byDay.keys());
   const cols: BarCol[] = [];
   for (let d = from; d < today; d++) {
     const [fares, running] = byDay.get(d) ?? [0, 0];
-    cols.push({ fares, costs: running, tip: [dateName(d), t("lineMoney.fares", { amount: usd(fares) }), t("lineMoney.running", { amount: usd(-running) }), t("lineMoney.net", { amount: usd(fares - running) })].join("\n") });
+    cols.push({ fares, costs: running, tip: [dateName(d), t("lineMoney.fares", { amount: usd(fares) }), t("lineMoney.running", { amount: usd(-running) }), t("lineMoney.net", { amount: usd(fares - running) })].concat(upkeep > 0 && fares + running > 0 ? [t("lineMoney.upkeep", { amount: usd(-upkeep) }), t("lineMoney.netAfter", { amount: usd(fares - running - upkeep) })] : []).join("\n") });
   }
   return (
     <>

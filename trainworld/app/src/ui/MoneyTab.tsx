@@ -1,7 +1,7 @@
 // The Money tab: cash, the ledger, the fare curve and the fleet.
 
 import { distance } from "../game/format";
-import { boatRunRule, boatsText, busesText, busRouteRule, busRunRule, currencySpec, fromShown, money, moneyCash, price, priceTyped, runCostHere, runCostLine, runCostRule, toShown, upkeepLines } from "../game/format";
+import { boatRunRule, boatsText, busesText, busRouteRule, busRunRule, midiRunRule, miniRunRule, currencySpec, fromShown, money, moneyCash, price, priceTyped, runCostHere, runCostLine, runCostRule, toShown, upkeepLines } from "../game/format";
 import { roundTo } from "../game/currency";
 import { borrow, repay, setFareBus, setFareCityScale, setFareFerry, setFareHsr, setFareRef, setFareScale, setFareTransfer, stationsById, world } from "../game/world";
 import { LOAN_AMOUNTS, LOAN_RATE, LOAN_TERM, loanAllowed, loanBalance, loanPayment, loanProfit, type Loan } from "../game/loan";
@@ -32,6 +32,7 @@ import { t, tCountry, tNumber } from "../i18n";
 /** two decimals, in the language's digits */
 const fix2 = (v: number) => tNumber(v, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+const operating = (d: DayLedger) => d.fares - d.running - (d.upkeep ?? 0);
 const ledgerNet = (d: DayLedger) => d.fares - d.running - (d.upkeep ?? 0) - (d.loan ?? 0) - d.trains - d.build;
 
 /** T-867: the Upkeep row's hover: the rule and the network's track and stations behind it. */
@@ -43,7 +44,7 @@ function upkeepTip(m: MoneyState): string {
 
 /** The New trains row's hover once the network has buses or boats (T-1464, T-2194). */
 function vehiclesTip(m: MoneyState): string | undefined {
-  const bus = m.fleetBus > 0 || m.busesNeeded > 0, boat = m.fleetFerry > 0 || m.boatsNeeded > 0;
+  const bus = m.fleetBus > 0 || m.busesNeeded > 0 || m.fleetMini > 0 || m.minibusesNeeded > 0 || m.fleetMidi > 0 || m.midibusesNeeded > 0, boat = m.fleetFerry > 0 || m.boatsNeeded > 0;
   return bus && boat ? t("moneyTab.boughtAll") : bus ? t("moneyTab.boughtBuses") : boat ? t("moneyTab.boughtBoats") : undefined;
 }
 
@@ -376,6 +377,11 @@ export function MoneyTab() {
           {cell(prev, (d) => -(d.upkeep ?? 0))}
           <TodayCell zone={zone} v={(d) => -(d.upkeep ?? 0)} />
         </tr>
+        <tr class="b">
+          <td data-tip={t("moneyTab.operatingTip")}>{t("moneyTab.operating")}</td>
+          {cell(prev, operating)}
+          <TodayCell zone={zone} v={operating} />
+        </tr>
         {zone === null && (m.loan || (prev?.loan ?? 0) > 0) && (
           <tr>
             <td data-tip={t("moneyTab.loanTerm", { days: LOAN_TERM })}>{t("moneyTab.ledgerLoan")}</td>
@@ -457,6 +463,32 @@ export function MoneyTab() {
             </Row>
             <Row label={t("moneyTab.busesSpare")}>
               {Math.max(0, m.fleetBus - m.busesNeeded)}
+            </Row>
+          </>
+        )}
+        {(m.fleetMini > 0 || m.minibusesNeeded > 0) && (
+          <>
+            <Row label={<span data-tip={t("moneyTab.busTip", { price: money(m.miniPrice * 1e6), rule: miniRunRule(m), route: busRouteRule(m) })}>{t("moneyTab.minibusesOwned")}</span>}>
+              <span data-tip={t("moneyTab.busesBought", { buses: busesText(m.fleetMini), price: money(m.miniPrice * 1e6), total: money(m.fleetMini * m.miniPrice * 1e6) })}>{m.fleetMini}</span>
+            </Row>
+            <Row label={t("moneyTab.minibusesNeeded")}>
+              {m.minibusesNeeded}
+            </Row>
+            <Row label={t("moneyTab.minibusesSpare")}>
+              {Math.max(0, m.fleetMini - m.minibusesNeeded)}
+            </Row>
+          </>
+        )}
+        {(m.fleetMidi > 0 || m.midibusesNeeded > 0) && (
+          <>
+            <Row label={<span data-tip={t("moneyTab.busTip", { price: money(m.midiPrice * 1e6), rule: midiRunRule(m), route: busRouteRule(m) })}>{t("moneyTab.midibusesOwned")}</span>}>
+              <span data-tip={t("moneyTab.busesBought", { buses: busesText(m.fleetMidi), price: money(m.midiPrice * 1e6), total: money(m.fleetMidi * m.midiPrice * 1e6) })}>{m.fleetMidi}</span>
+            </Row>
+            <Row label={t("moneyTab.midibusesNeeded")}>
+              {m.midibusesNeeded}
+            </Row>
+            <Row label={t("moneyTab.midibusesSpare")}>
+              {Math.max(0, m.fleetMidi - m.midibusesNeeded)}
             </Row>
           </>
         )}

@@ -26,7 +26,7 @@ import { holidayOn, kindIn, lineCountry } from "./holidays";
 import type { Demand, LineInput, LineStats } from "./types";
 import type { Vehicle } from "./vehicle";
 import { cameraMoving, guideVerbose } from "./ui";
-import { trainType } from "./trainTypes";
+import { busRunKm, trainType } from "./trainTypes";
 
 export interface LineToday {
   /** riders boarded in the past 24 hours, or yesterday (a change of line boards again), the line's own stops */
@@ -205,7 +205,7 @@ export function runningToday(l: LineInput, st: LineStats): number {
     const kind = kindIn(country, Math.floor(h / 24));
     const rest = (kind === 1 || kind === 2 || kind === 3) && st.restTph ? st.restTph[level[PERIODS[p].demand]] : undefined;
     // T-1464: a bus line's buses cost a bus-km each
-    const perKm = st.bus?.ferry ? boatRunKm(m, boatOf(st.bus)) : st.bus ? m.runCostBusKm : k.runCostTrainKm + cars * k.runCostCarKm;
+    const perKm = st.bus?.ferry ? boatRunKm(m, boatOf(st.bus)) : st.bus ? busRunKm(m, st) : k.runCostTrainKm + cars * k.runCostCarKm;
     cost += (rest ?? tph[p]) * (st.oneWay ? 1 : 2) * st.km * perKm * m.economy *(Math.min(h + 1, t) - Math.max(h, t0));
   }
   // T-2669: at its countries' prices, as the clock worker drains it

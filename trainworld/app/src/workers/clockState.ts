@@ -366,6 +366,8 @@ export function pricesOf(p: ArrayLike<number>) {
     brtRouteKm: p[28], upkeepBrtKm: p[29], brtKmh: p[30],
     // T-3922: upkeep a game day of what is bought on a station over its price
     upkeepUpgradeShare: p[31],
+    // fork (dev): a minibus's price and running cost a bus-km
+    miniPrice: p[32], runCostMiniKm: p[33], midiPrice: p[34], runCostMidiKm: p[35],
   };
 }
 export let prices = pricesOf([2.5, 2, 100, 9]);

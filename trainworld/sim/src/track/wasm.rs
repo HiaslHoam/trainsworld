@@ -121,7 +121,7 @@ pub struct TrackApi {
     /// own trains rose, a weekend's need)
     trains_bought: Vec<(u32, f64)>,
     /// T-4272: the fleets `trains_bought` bought cars of, bit k for fleet k, since `take_bought_vehicle`
-    bought_fleets: u8,
+    bought_fleets: u16,
     /// T-4272: owed services that could move running lines' trains were worked out since `take_settled_running`
     settled_running: bool,
     /// T-3137: the points the next route's ends join double track nearest (`set_route_join`), and
@@ -318,18 +318,18 @@ fn cars_needed_with(w: &TrackWorld, most: &mut lines::Limits) -> [u32; FLEETS] {
 
 /// The fleets: ordinary cars, high-speed cars, buses, Medium boats, trams, Small boats, Large boats
 /// (T-3892, `ferry::Boat::fleet`).
-const FLEETS: usize = 7;
+const FLEETS: usize = 9; // fork (dev): and 7 minibuses, 8 midibuses
 /// The boat fleets, Small, Medium and Large.
 const BOAT_FLEETS: [usize; 3] = [5, 3, 6];
 
 /// Which fleet a line's trains come from: 0 ordinary cars, 1 high-speed cars, 2 buses, 3 Medium boats,
 /// 4 trams, 5 Small boats, 6 Large boats.
 fn fleet_kind(n: &Network, l: usize) -> usize {
-    if n.line_bus[l].is_some() { 2 } else if let Some(r) = n.line_ferry[l].as_ref() { r.boat.fleet() } else if n.line_tram(l as u32) { 4 } else { n.line_fast[l] as usize }
+    if n.line_bus[l].is_some() { match n.line_bus_size(l as u32) { crate::track::params::MINIBUS_TYPE => 7, crate::track::params::MIDIBUS_TYPE => 8, _ => 2 } } else if let Some(r) = n.line_ferry[l].as_ref() { r.boat.fleet() } else if n.line_tram(l as u32) { 4 } else { n.line_fast[l] as usize }
 }
 
 /// Price of a car of each kind (a bus or a boat counting as one), US$M.
-const CAR_PRICES: [f64; FLEETS] = [CAR_PRICE, HS_CAR_PRICE, BUS_PRICE, BOAT_PRICE, TRAM_CAR_PRICE, SMALL_BOAT_PRICE, LARGE_BOAT_PRICE];
+const CAR_PRICES: [f64; FLEETS] = [CAR_PRICE, HS_CAR_PRICE, BUS_PRICE, BOAT_PRICE, TRAM_CAR_PRICE, SMALL_BOAT_PRICE, LARGE_BOAT_PRICE, MINIBUS_PRICE, MIDIBUS_PRICE];
 
 /// A constructed edge's upkeep a game day, US$M; None for blueprint, and for crossovers, which cost
 /// nothing on top of their track (T-867).

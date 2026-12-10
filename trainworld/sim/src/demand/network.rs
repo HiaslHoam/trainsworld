@@ -154,7 +154,7 @@ impl Network {
     /// bus-only stop), or it has a bus-only stop.
     #[inline]
     pub fn bus_line(&self, l: usize) -> bool {
-        self.line_crush.get(l).is_some_and(|&c| c == BUS_CARS * super::api::CRUSH_PER_CAR)
+        self.line_crush.get(l).is_some_and(|&c| c <= BUS_CARS * super::api::CRUSH_PER_CAR + 1e-4) // fork (dev): a minibus holds less than a bus, and no train line holds so few
             || self.line_stops[self.line_off[l] as usize..self.line_off[l + 1] as usize].iter().any(|&st| self.bus_only(st as usize))
     }
     /// T-3888: whether line `l`'s trips can pay the stairs: a train or a tram, not a bus or a ferry

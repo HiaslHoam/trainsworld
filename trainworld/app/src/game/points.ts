@@ -29,7 +29,7 @@ import { stopsById } from "./world";
 import { zonesLoaded } from "./zones";
 import type { LineInput, LineStats, WorldView } from "./types";
 import type { MoneyState } from "../workers/protocol";
-import { trainType } from "./trainTypes";
+import { busRunKm, trainType } from "./trainTypes";
 
 export const POINTS_PER_TRIP = 20;
 export const POINTS_PER_KM = 1;
@@ -183,13 +183,13 @@ function regsOf(loc: NonNullable<PointsLine["local"]>, pbs: number[]): Map<strin
   return regs;
 }
 
-type RunPrices = Pick<MoneyState, "runCostTrainKm" | "runCostCarKm" | "hsRunCostTrainKm" | "hsRunCostCarKm" | "runCostBusKm" | "runCostBoatKm" | "runCostSmallBoatKm" | "runCostLargeBoatKm" | "economy">;
+type RunPrices = Pick<MoneyState, "runCostTrainKm" | "runCostCarKm" | "hsRunCostTrainKm" | "hsRunCostCarKm" | "runCostBusKm" | "runCostMiniKm" | "runCostMidiKm" | "runCostBoatKm" | "runCostSmallBoatKm" | "runCostLargeBoatKm" | "economy">;
 let runKey = "", runSame: RunPrices | null = null;
 /** The running cost prices, the same object while they are the same (the money state changes every settle). */
 const runPrices = computed<RunPrices | null>(() => {
   const m = moneyState.value;
   if (!m) return (runKey = "", runSame = null);
-  const p: RunPrices = { runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, hsRunCostTrainKm: m.hsRunCostTrainKm, hsRunCostCarKm: m.hsRunCostCarKm, runCostBusKm: m.runCostBusKm, runCostBoatKm: m.runCostBoatKm, runCostSmallBoatKm: m.runCostSmallBoatKm, runCostLargeBoatKm: m.runCostLargeBoatKm, economy: m.economy };
+  const p: RunPrices = { runCostTrainKm: m.runCostTrainKm, runCostCarKm: m.runCostCarKm, hsRunCostTrainKm: m.hsRunCostTrainKm, hsRunCostCarKm: m.hsRunCostCarKm, runCostBusKm: m.runCostBusKm, runCostMiniKm: m.runCostMiniKm, runCostMidiKm: m.runCostMidiKm, runCostBoatKm: m.runCostBoatKm, runCostSmallBoatKm: m.runCostSmallBoatKm, runCostLargeBoatKm: m.runCostLargeBoatKm, economy: m.economy };
   const key = JSON.stringify(p);
   if (key !== runKey || !runSame) { runKey = key; runSame = p; }
   return runSame;
@@ -241,7 +241,7 @@ function coverLine(l: LineInput, st: LineStats, money: LineMoney | undefined, dm
   const tph = dm?.tph ?? l.tphP, cars = dm?.cars === undefined ? st.cars : dm.cars / (st.fast || st.tram || st.bus ? 1 : trainType(st.ttype).riders); // fork (dev): demand's cars carry the type's riders
   const tt = trainType(st.ttype); // fork (dev)
   const [train, car] = st.fast ? [r.hsRunCostTrainKm, r.hsRunCostCarKm] : [r.runCostTrainKm * tt.run, r.runCostCarKm * tt.run];
-  const perKm = st.bus?.ferry ? boatRunKm(r, boatOf(st.bus)) : st.bus ? r.runCostBusKm : train + cars * car;
+  const perKm = st.bus?.ferry ? boatRunKm(r, boatOf(st.bus)) : st.bus ? busRunKm(r, st) : train + cars * car;
   let run = 0;
   PERIODS.forEach((_, i) => { run += tph[i] * (st.oneWay ? 1 : 2) * st.km * perKm * r.economy * PERIOD_HOURS[i]; });
   run *= runFactorOf(runShares, zoneCountry); // T-2669, as `lineRunFactor`

@@ -1116,3 +1116,32 @@ fn an_exact_stop_beside_a_station_stays_a_plain_stop_through_a_redraw_and_a_save
     assert_eq!(a.set_bus_stop(b, at[1], at[2], false), 0);
     assert!(!a.save().windows(4).any(|w| w == b"LBE1"));
 }
+
+/// Fork (dev): a minibus line holds two fifths of a bus, comes from a fleet of its own at its own price and runs at its own cost.
+#[test]
+fn a_minibus_line_has_its_own_fleet_price_and_running_cost() {
+    let mut a = api();
+    rail(&mut a, 10, 5000.0);
+    let b = a.new_line_id();
+    assert_eq!(a.set_bus_line(b, &[5000.0, 6100.0, 1.0, 5000.0, 100.0, 1.0], 480, 600, 1200, 30.0, 120.0, 0x2d7dd2, "B1".into()), 0, "{}", a.issues());
+    assert_eq!(a.set_bus_size(b, MINIBUS_TYPE), 0, "{}", a.issues());
+    assert!(a.bus_size(b) == MINIBUS_TYPE && a.line_cap_scale(b) == MINIBUS_RIDERS);
+    let cash = a.cash();
+    let road = 6000.0 * ROAD_FACTOR;
+    assert_eq!(a.construct_line(b), 0, "{}", a.issues());
+    let ls = &a.w.svc.lines[b as usize];
+    assert!((ls.crush() - 80.0 * MINIBUS_RIDERS).abs() < 1e-9, "{}", ls.crush());
+    let minis = ls.trains[0];
+    assert!(minis > 0 && a.fleet_minibus() == minis && a.fleet_bus() == 0 && a.buses_needed() == 0);
+    assert!((cash - a.cash() - (road / 1000.0 * BUS_ROUTE_COST_PER_KM + minis as f64 * MINIBUS_PRICE)).abs() < 1e-6);
+    let saved = a.save();
+    assert!(a.load(&saved));
+    assert!(a.bus_size(b) == MINIBUS_TYPE);
+    // a midibus: its own fleet and price
+    assert_eq!(a.set_bus_size(b, MIDIBUS_TYPE), 0, "{}", a.issues());
+    assert!(a.bus_size(b) == MIDIBUS_TYPE && a.fleet_midibus() > 0 && a.line_cap_scale(b) == MIDIBUS_RIDERS);
+    assert!((a.w.svc.lines[b as usize].crush() - 80.0 * MIDIBUS_RIDERS).abs() < 1e-9);
+    // back to buses: the buses it needs are bought, the minibuses stay as spares
+    assert_eq!(a.set_bus_size(b, 0), 0, "{}", a.issues());
+    assert!(a.bus_size(b) == 0 && a.fleet_bus() > 0 && a.fleet_minibus() == minis);
+}

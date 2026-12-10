@@ -147,7 +147,7 @@ impl LineSvc {
     }
     /// Riders a train, bus or boat takes at crush.
     pub fn crush(&self) -> f64 {
-        if self.ferry { super::boarding::CRUSH_PER_CAR * self.boat.cars() as f64 } else if self.is_bus() { BUS_CRUSH } else { super::boarding::CRUSH_PER_CAR * self.cars.max(1) as f64 * super::params::train_type(self.ttype).riders }
+        if self.ferry { super::boarding::CRUSH_PER_CAR * self.boat.cars() as f64 } else if self.is_bus() { BUS_CRUSH * match self.ttype { super::params::MINIBUS_TYPE => super::params::MINIBUS_RIDERS, super::params::MIDIBUS_TYPE => super::params::MIDIBUS_RIDERS, _ => 1.0 } } else { super::boarding::CRUSH_PER_CAR * self.cars.max(1) as f64 * super::params::train_type(self.ttype).riders }
     }
     /// Riders a train, bus or boat takes at its rated load (100%, T-2186): two thirds of its crush
     /// for all three (T-2919).
@@ -1093,6 +1093,7 @@ fn build_on(net: &Network, l: u32, stops: &[u32], path: &[u32], running: bool) -
 /// street stop (T-1798), with no capacity holds.
 fn build_bus(net: &Network, l: u32, r: &super::bus::BusRoute) -> LineSvc {
     let mut ls = LineSvc::default();
+    ls.ttype = net.line_type_id(l); // fork (dev): a minibus line's (`params::MINIBUS_TYPE`)
     let plan = super::bus::plan_route(net, l, r, r.built);
     if plan.stops.len() < 2 {
         return ls;

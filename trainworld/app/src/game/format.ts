@@ -314,6 +314,9 @@ export const busesText = (n: number) => t("format.buses", { n });
 export const busRunRule = (m: { runCostBusKm: number }) => t("format.busRunRule", { amount: perUnitText(m.runCostBusKm), unit: distUnit() });
 /** T-1464: a route's price on Construct, "$1M per km of route". */
 export const busRouteRule = (m: { busRouteKm: number }) => t("format.busRouteRule", { amount: money(perDistance(m.busRouteKm * 1e6)), unit: distUnit() });
+/** Fork (dev): a minibus's running cost as the bus rule's sentence. */
+export const miniRunRule = (m: { runCostMiniKm: number }) => t("format.busRunRule", { amount: perUnitText(m.runCostMiniKm), unit: distUnit() });
+export const midiRunRule = (m: { runCostMidiKm: number }) => t("format.busRunRule", { amount: perUnitText(m.runCostMidiKm), unit: distUnit() });
 export const boatsText = (n: number) => t("format.boats", { n });
 /** T-2194: "$40 per boat-km", in the shown unit. */
 export const boatRunRule = (m: { runCostBoatKm: number }) => t("format.boatRunRule", { amount: perUnitText(m.runCostBoatKm), unit: distUnit() });

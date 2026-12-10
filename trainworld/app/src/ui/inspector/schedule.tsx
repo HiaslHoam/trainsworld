@@ -30,6 +30,7 @@ import { AUTO_SLACK, autoTrainsFor, headwayFromMinutes, nextHeadway, pairRows, r
 import { Row, Segmented, shakeEl, Stepper } from "../widgets";
 import { demandPending, Spinner } from "../Spinner";
 import { composing } from "../keys";
+import { busStock } from "../../game/trainTypes";
 
 /** A demand level's name, capitalised: "High". */
 export const demandLabel = (d: Demand): string => t("schedule.demandName", { demand: d });
@@ -60,6 +61,8 @@ const buys = (unit: (n: number) => string, n: number, price: number, spare: numb
 };
 export const carsBought = (k: { carPrice: number; spare: number }, cars: number): string => buys(carsText, cars, k.carPrice, k.spare);
 /** T-3892: the same for `n` boats of a size. */
+/** Fork (dev): the same for `n` buses or minibuses (`price` US$M each). */
+export const busesBought = (k: { price: number; spare: number }, n: number): string => buys((b) => vehiclesText("bus", b), n, k.price, k.spare);
 export const boatsBought = (k: { price: number; spare: number }, n: number): string => buys((b) => vehiclesText("boat", b), n, k.price, k.spare);
 
 /** What a schedule change draws on: a train's cars of its kind (T-631), or buses or boats. */
@@ -69,7 +72,7 @@ function stockOf(m: MoneyState, st: LineStats, v: Vehicle): { unit: (n: number) 
     const k = trainKind(m, st.fast, st.tram, st.ttype);
     return { unit: carsText, per: st.cars, price: k.carPrice, spare: k.spare };
   }
-  const [owned, needed, price] = v === "boat" ? boatFleet(m, st) : [m.fleetBus, m.busesNeeded, m.busPrice];
+  const [owned, needed, price] = v === "boat" ? boatFleet(m, st) : busStock(m, st);
   return { unit: (n) => vehiclesText(v, n), per: 1, price, spare: Math.max(0, owned - needed) };
 }
 

@@ -35,6 +35,7 @@ import { checkPatches, freshly, freshNow, perLineOf, PerRecord, sameBuilt, world
 import { timed } from "./stepTimes";
 import type { MoneyState, RegionNow } from "../workers/protocol";
 import type { DayLedger, HourLedger } from "../workers/saveFile";
+import { busStock } from "./trainTypes";
 
 export type { MoneyState };
 
@@ -63,7 +64,7 @@ export function trainShortfall(id: LineId, trains: readonly number[]): { need: n
 export function carShortfall(id: LineId, more: number): { need: number; have: number } | null {
   const m = moneyState.peek(), st = world.peek()?.lineStats[id];
   if (!m || !st || st.status !== "running" || m.mode === "sandbox" || !(more > 0)) return null;
-  const [owned, needed, price] = st.bus?.ferry ? boatFleet(m, st) : st.bus ? [m.fleetBus, m.busesNeeded, m.busPrice]
+  const [owned, needed, price] = st.bus?.ferry ? boatFleet(m, st) : st.bus ? busStock(m, st)
     : st.tram ? [m.fleetTram, m.tramsNeeded, m.tramPrice] : st.fast ? [m.fleetFast, m.carsNeededFast, m.hsCarPrice] : [m.fleet, m.carsNeeded, m.carPrice];
   const need = Math.max(0, needed + more - owned) * price, have = liveMoney.peek().cash;
   return need > 1e-9 && need > have + 1e-6 ? { need, have } : null;

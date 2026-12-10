@@ -12,7 +12,9 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { shown } from "../../game/pending";
 import { demandAt, lineSeconds } from "../../game/clock";
 import { periodAt } from "../../game/periods";
-import { count, distance, distUnit, duration, exact, metresFromShown, metresToShown, millions, money, perDistance, shortDistance, speed } from "../../game/format";
+import { busRunRule, count, distance, distUnit, duration, exact, metresFromShown, metresToShown, millions, money, midiRunRule, miniRunRule, perDistance, shortDistance, speed } from "../../game/format";
+import { BUS_CARS, RATED_PER_CAR } from "../../game/boarding";
+import { BUS_SIZE_RIDERS, busSize, busStock } from "../../game/trainTypes";
 import { moneyState } from "../../game/money";
 import { BOATS, boatOf, boatStock, type Boat } from "../../game/boats";
 import { t } from "../../i18n";
@@ -35,7 +37,7 @@ import { RoundTrip, ScheduleButtons, StopToday, StopTransfers, StretchHalf, stre
 import { LineFare, LineMoney } from "./LineMoney";
 import { PurposeSplit } from "./PurposeSplit";
 import { drawnReversed } from "../../game/northUp";
-import { AverageSpeed, boatsBought, PastDay, Schedule, useLinePeriods } from "./schedule";
+import { AverageSpeed, boatsBought, busesBought, PastDay, Schedule, useLinePeriods } from "./schedule";
 import { LineTitle, useLineTitle } from "./LineTitle";
 import { afterCopy } from "../../game/lineGroups";
 
@@ -301,6 +303,35 @@ function ChangingToTrains({ l, bus }: { l: LineInput; bus: ClockBus }) {
   );
 }
 
+/** Fork (dev): a bus line's vehicle: a bus, a midibus (about 35 riders) or a minibus (about 20, for thin rural routes). The smaller
+ * are cheaper to buy and run, each with a fleet of its own. Each hovers its riders, price and running cost; a switch on a running
+ * line buys what the line needs of the new kind beyond its spares (the old ones stay in the depot). */
+function VehicleChoice({ l, st }: { l: LineInput; st: LineStats }) {
+  const m = moneyState.value, now = busSize(st);
+  const tip = (size: 0 | 1 | 2) => {
+    if (!m) return undefined;
+    const probe = { bus: st.bus, ttype: size };
+    const [owned, needed, price] = busStock(m, probe);
+    const riders = Math.round(BUS_CARS * RATED_PER_CAR * BUS_SIZE_RIDERS[size]);
+    const rule = size === 1 ? miniRunRule(m) : size === 2 ? midiRunRule(m) : busRunRule(m);
+    let s = t("busInspector.vehicleTip", { riders: exact(riders), price: money(price * 1e6), rule });
+    const need = fleetOf(st);
+    if (size !== now && st.status === "running" && need > 0) s += "\n" + busesBought({ price, spare: Math.max(0, owned - needed) }, need);
+    return s;
+  };
+  const names: [0 | 1 | 2, string][] = [[0, t("busInspector.vehicleBus")], [2, t("busInspector.vehicleMidi")], [1, t("busInspector.vehicleMini")]];
+  return (
+    <li>
+      <span class="grow">{t("busInspector.vehicle")}</span>
+      <Segmented<0 | 1 | 2>
+        options={names.map(([size, name]) => [size, <span data-tip={tip(size)}>{name}</span>])}
+        value={now}
+        onChange={(size) => { if (size !== now) void edit({ op: "busSize", line: l.num, size }); }}
+      />
+    </li>
+  );
+}
+
 // ---------------------------------------------------------------- the panel
 
 /** T-3892: a ferry line's boat size, where a train line has its train type: each hover its riders and speed, and on
@@ -473,6 +504,7 @@ export function BusInspector({ id }: { id: string }) {
       <Schedule l={l} st={st} period={periodAt(lineSeconds(st))} crowd={periods} copy={<ScheduleButtons l={l} st={st} />} />
       <ul class="rows">
         {ferry && <BoatSize l={l} st={st} bus={bus} />}
+        {!ferry && <VehicleChoice l={l} st={st} />}
         {!ferry && <BrtRow l={l} bus={bus} />}
         <AverageSpeed st={st} lev={lev} />
       </ul>

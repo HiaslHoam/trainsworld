@@ -148,6 +148,7 @@ export type EditOp =
   | { op: "busHand"; line: number }
   /** T-3907: a bus line on BRT or off it; switching on a constructed line is paid at once */
   | { op: "busBrt"; line: number; on: boolean }
+  | { op: "busSize"; line: number; size: 0 | 1 | 2 } // fork (dev): a bus line's vehicle: bus, minibus or midibus
   /** T-2891: a stop on a by-hand bus line put where the route is nearest (x, y), or (`on` false) the stop there taken out */
   | { op: "busHandStop"; line: number; x: number; y: number; on: boolean; exact?: boolean }
   /** T-2194: a planned ferry line over its ports in route order (a port's node, or a new one added
@@ -529,6 +530,15 @@ export interface MoneyState {
   /** T-1464: buses owned and needed; a bus's price US$M, its running cost a bus-km and a route's
    * upkeep a road-km a day (real US$), a route's price a road-km US$M */
   fleetBus: number;
+  /** fork (dev): minibuses owned and needed, a minibus's price US$M and its running cost a bus-km (real US$) */
+  fleetMini: number;
+  minibusesNeeded: number;
+  miniPrice: number;
+  runCostMiniKm: number;
+  fleetMidi: number;
+  midibusesNeeded: number;
+  midiPrice: number;
+  runCostMidiKm: number;
   busesNeeded: number;
   busPrice: number;
   runCostBusKm: number;

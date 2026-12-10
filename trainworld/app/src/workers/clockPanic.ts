@@ -34,10 +34,10 @@ const MAX_PANICS_PER_MINUTE = 3;
 const MAX_PANICS = 8;
 
 /** the network, cash and fleet after the last load or edit */
-type Kept = { net: Uint8Array; cash: number; fleet: number; fleetFast: number; fleetBus: number; fleetFerry: number; fleetFerrySmall: number; fleetFerryLarge: number; fleetTram: number };
+type Kept = { net: Uint8Array; cash: number; fleet: number; fleetFast: number; fleetBus: number; fleetMini: number; fleetMidi: number; fleetFerry: number; fleetFerrySmall: number; fleetFerryLarge: number; fleetTram: number };
 export let kept: Kept | null = null;
 function modelNow(a: TrackApi): Kept {
-  return { net: a.save(), cash: a.cash(), fleet: a.fleet(), fleetFast: a.fleet_fast(), fleetBus: a.fleet_bus(), fleetFerry: a.fleet_ferry(), fleetFerrySmall: a.fleet_ferry_small(), fleetFerryLarge: a.fleet_ferry_large(), fleetTram: a.fleet_tram() };
+  return { net: a.save(), cash: a.cash(), fleet: a.fleet(), fleetFast: a.fleet_fast(), fleetBus: a.fleet_bus(), fleetMini: a.fleet_minibus(), fleetMidi: a.fleet_midibus(), fleetFerry: a.fleet_ferry(), fleetFerrySmall: a.fleet_ferry_small(), fleetFerryLarge: a.fleet_ferry_large(), fleetTram: a.fleet_tram() };
 }
 export function keep() {
   try {
@@ -139,6 +139,8 @@ async function rebuildModel(fromKept: boolean) {
   api!.set_fleet(k.fleet);
   api!.set_fleet_fast(k.fleetFast);
   api!.set_fleet_bus(k.fleetBus);
+  api!.set_fleet_minibus(k.fleetMini);
+  api!.set_fleet_midibus(k.fleetMidi);
   api!.set_fleet_ferry(k.fleetFerry);
   api!.set_fleet_ferry_small(k.fleetFerrySmall);
   api!.set_fleet_ferry_large(k.fleetFerryLarge);

@@ -87,12 +87,26 @@ impl Network {
     }
     /// Fork (dev): a line's train type: the standard train for a bus, ferry, tram or high-speed line.
     pub fn line_type(&self, l: u32) -> &'static crate::track::params::TrainType {
-        crate::track::params::train_type(self.line_type_id(l))
+        match self.line_bus_size(l) {
+            crate::track::params::MINIBUS_TYPE => &crate::track::params::MINIBUS,
+            crate::track::params::MIDIBUS_TYPE => &crate::track::params::MIDIBUS,
+            _ => crate::track::params::train_type(self.line_type_id(l)),
+        }
+    }
+    /// Fork (dev): a bus line's vehicle: 0 a bus, `MINIBUS_TYPE` or `MIDIBUS_TYPE` (`line_ttype` on a bus line that is no ferry).
+    pub fn line_bus_size(&self, l: u32) -> u8 {
+        let i = l as usize;
+        if self.line_bus[i].is_some() && self.line_ferry[i].is_none() { match self.line_ttype[i] & 0x0F { t @ (crate::track::params::MINIBUS_TYPE | crate::track::params::MIDIBUS_TYPE) => t, _ => 0 } } else { 0 }
+    }
+    /// Fork (dev): whether a line is a bus line of minibuses.
+    pub fn line_minibus(&self, l: u32) -> bool {
+        self.line_bus_size(l) == crate::track::params::MINIBUS_TYPE
     }
     /// Fork (dev): the index of `line_type` (0 for a line that has no train types).
     pub fn line_type_id(&self, l: u32) -> u8 {
         let i = l as usize;
-        if self.line_fast[i] || self.line_bus[i].is_some() || self.line_ferry[i].is_some() || self.line_tram(l) { 0 } else { self.line_ttype[i] & 0x0F }
+        if self.line_bus_size(l) != 0 { self.line_bus_size(l) }
+        else if self.line_fast[i] || self.line_bus[i].is_some() || self.line_ferry[i].is_some() || self.line_tram(l) { 0 } else { self.line_ttype[i] & 0x0F }
     }
     /// Fork (dev): how many units run coupled as one train (1, or 2 in double traction; bit 4 of `line_ttype`).
     pub fn line_units(&self, l: u32) -> u8 {

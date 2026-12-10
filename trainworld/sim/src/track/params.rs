@@ -258,6 +258,20 @@ pub const BRT_STATION_STOP_S: f64 = 18.0;
 pub const STREET_TRAM_UPKEEP: f64 = 0.6;
 /// A bus's riders at crush: a third of a train car (T-2919; demand's `BUS_CARS`), 53 at the rated load.
 pub const BUS_CRUSH: f64 = 80.0;
+/// Fork (dev): a minibus (a 20-seater for thin rural routes): the share of a bus's riders it holds, its price US$M and its
+/// running cost per bus-km, real US$ (a third of a bus's price at two-fifths of its riders, a third of its running cost).
+/// It is a kind of bus line (`line_ttype` 1 on a bus line) with a fleet of its own (`wasm::FLEETS` 7).
+pub const MINIBUS_RIDERS: f64 = 0.4;
+pub const MINIBUS_PRICE: f64 = 0.2;
+pub const RUN_COST_MINIBUS_KM: f64 = 2.0;
+/// The `line_ttype` of a minibus line.
+pub const MINIBUS_TYPE: u8 = 1;
+/// Fork (dev): a midibus (a 35-seater, between the minibus and the bus): its riders against a bus's, price US$M and running cost
+/// per bus-km, real US$; fleet `wasm::FLEETS` 8, `line_ttype` 2 on a bus line.
+pub const MIDIBUS_RIDERS: f64 = 0.65;
+pub const MIDIBUS_PRICE: f64 = 0.35;
+pub const RUN_COST_MIDIBUS_KM: f64 = 3.5;
+pub const MIDIBUS_TYPE: u8 = 2;
 
 // ---- ferries (T-2193, notes/T-2177.md 3.1, 3.4, 3.5) ----
 
@@ -360,6 +374,12 @@ pub const TRAIN_TYPES: [TrainType; 4] = [
     TrainType { id: "railbus", riders: 0.4, price: 0.4, run: 0.5, v_kmh: 120.0, max_cars: 2, comfort: 2, electric: false },
     TrainType { id: "longhaul", riders: 0.8, price: 1.7, run: 1.3, v_kmh: 160.0, max_cars: 0, comfort: 5, electric: true },
 ];
+
+/// Fork (dev): what a minibus line counts as (`Network::line_type`): its riders against a standard bus's, one unit of its
+/// own fleet (the fleet's price is `MINIBUS_PRICE`) and the bus's speed.
+pub static MINIBUS: TrainType = TrainType { id: "minibus", riders: MINIBUS_RIDERS, price: 1.0, run: 1.0, v_kmh: 160.0, max_cars: 0, comfort: 2, electric: false };
+
+pub static MIDIBUS: TrainType = TrainType { id: "midibus", riders: MIDIBUS_RIDERS, price: 1.0, run: 1.0, v_kmh: 160.0, max_cars: 0, comfort: 3, electric: false };
 
 /// The train type of index `i` (a number out of range is the standard train).
 pub fn train_type(i: u8) -> &'static TrainType {
