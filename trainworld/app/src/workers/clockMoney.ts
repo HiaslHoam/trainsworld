@@ -15,7 +15,6 @@ import { game, moneyLag } from "./clockMain";
 import { kept } from "./clockPanic";
 import { moneyPost, patchMode } from "./clockPost";
 import { subsidies } from "./clockState";
-import { trainType } from "../game/trainTypes";
 import { achievements, api, clk, copyOf, costHour, dayShift, fareHour, fares, goals, guide, heldCharges, holidayData, hourLedger, hourShape, incomePerHour, kindOfLine, ledger, LEDGER_DAYS, LEDGER_HOURS, ledgerDay, lineCountries, lineIncome, lineNotes, linePoints, lineRides, lineShares, loan, modded, mode, moneyFrozen, NP, partCost, partFare, partHour, peakC, prices, putHourLedger, putLedger, putLoan, putPartCost, putPartFare, putPartHour, putSettledT, rideHour, ridesPerHour, rowOfLine, runTail, send, settledT, stars, syncHolidays, TEN, upkeepRegions, wallNow } from "./clockState";
 
 /** T-531: each region's ledgers, kept as the network's (a zone id; "" outside every zone or not yet
@@ -167,14 +166,15 @@ function regionLines() {
   const costs: { id: number; shift: number; run: number[]; tail: number[][]; rowOf: (day: number) => DayRow; shares: [string, number][] }[] = [];
   for (let i = 0; i < li.length; i += 22) {
     if (li[i + 3] !== 1) continue;
-    const id = li[i], km = li[i + 9] / 1000, cars = li[i + 21] || li[i + 8];
-    const tt = trainType(a.line_ttype(id)); // fork (dev): a train type's running cost
-    const [perTrainKm, perCarKm] = a.line_fast(id) ? [prices.hsRunCostTrainKm, prices.hsRunCostCarKm] : [prices.runCostTrainKm * tt.run, prices.runCostCarKm * tt.run];
+    const id = li[i], km = li[i + 9] / 1000;
+    // fork (dev): the rate the track model charges the line's kind (a bus, minibus, boat or tram is not a train; a train
+    // type's multiple counted), not the train rates every line was given here
+    const perKm = a.line_run_rate(id);
     const f = a.line_run_factor(id); // T-2669: its countries' prices
     const ways = a.line_one_way(id) ? 1 : 2; // T-2981
     // the rates from the track model, so the cost drained is that of the trains it runs
     const tph = TEN.map((k) => a.line_tph_period_on(id, Math.floor(k / NP), k % NP));
-    const run = tph.map((t) => t * ways * km * (perTrainKm + perCarKm * cars) * unit * f);
+    const run = tph.map((t) => t * ways * km * perKm * unit * f);
     costs.push({ id, shift: a.line_shift(id), run, tail: runTail(li, i, run, tph), rowOf: rowOfLine(id), shares: lineShares.get(id)?.run ?? [] });
   }
   const fares = [...lineIncome].map(([id, per]) => ({ id, shift: a.line_shift(id), kindOf: kindOfLine(id), per, shares: lineShares.get(id)?.fare ?? [] }));

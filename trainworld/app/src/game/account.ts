@@ -29,6 +29,7 @@ import { listGames, newGameId, onTokenGone, type CloudContext } from "../workers
 import { listSlots, writeSync } from "../workers/saveFile";
 import { t } from "../i18n";
 import { TRACK_BUILD } from "./trackBuild";
+import { relayBase } from "./relayTransport";
 import { patientFetch, CLOUD_STALL_MS } from "../workers/patientFetch";
 
 export interface AccountView {
@@ -39,7 +40,7 @@ export interface AccountView {
   pendingEmail: string;
 }
 interface Session { token: string; account: AccountView }
-export interface AccountConfig { googleClientId: string; dev: boolean; password: boolean; signIn: boolean; trainworld?: boolean; trainworldGames?: boolean; trainworldFeedback?: boolean; trainworldFeedbackThreads?: boolean; /** T-3326: how many screenshots a new feedback takes; absent or 0 on a server that drops them */ trainworldFeedbackImages?: number; trainworldPing?: boolean; trainworldAchievements?: boolean; trainworldCommunity?: boolean; trainworldCommunityPreview?: boolean; trainworldCommunitySearch?: boolean; trainworldCommunityPages?: boolean; /** T-3652: the list takes view=newest */ trainworldCommunityNewest?: boolean; trainworldFlags?: boolean; /** T-3807: PUT /trainworld/name */ trainworldRename?: boolean; /** T-3879: the `profit` board */ trainworldProfit?: boolean; /** T-3279: the flag list version the server accepts (game/flags.json `set`) */ trainworldFlagSet?: number }
+export interface AccountConfig { googleClientId: string; dev: boolean; password: boolean; signIn: boolean; /** fork: false on a private relay (relay/accounts.mjs), where an administrator makes the accounts: no sign-up, mail or deleting */ register?: boolean; trainworld?: boolean; trainworldGames?: boolean; trainworldFeedback?: boolean; trainworldFeedbackThreads?: boolean; /** T-3326: how many screenshots a new feedback takes; absent or 0 on a server that drops them */ trainworldFeedbackImages?: number; trainworldPing?: boolean; trainworldAchievements?: boolean; trainworldCommunity?: boolean; trainworldCommunityPreview?: boolean; trainworldCommunitySearch?: boolean; trainworldCommunityPages?: boolean; /** T-3652: the list takes view=newest */ trainworldCommunityNewest?: boolean; trainworldFlags?: boolean; /** T-3807: PUT /trainworld/name */ trainworldRename?: boolean; /** T-3879: the `profit` board */ trainworldProfit?: boolean; /** T-3279: the flag list version the server accepts (game/flags.json `set`) */ trainworldFlagSet?: number }
 export interface BoardSetting { on: boolean; name: string; /** set when a moderator hid the display name; absent on a server that does not say */ nameHidden?: boolean; /** T-3269: the flag beside the name, game/flags.ts */ flag?: string }
 export interface BoardRow { rank: number; name: string; value: number; flag?: string }
 export interface Board { board: string; count: number; rows: BoardRow[]; me?: BoardRow }
@@ -59,8 +60,13 @@ const GAMES_ON_KEY = "trainworld.games-on.v1";
 
 const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 
-function apiChoice(): "live" | "local" | null {
+/** fork: the private relay this page belongs to (game/relayTransport.ts: its own site, or `?relay=` while developing), whose
+ * users and saved games are the account (relay/accounts.mjs); null when there is none */
+const RELAY = TRACK_BUILD ? null : relayBase();
+
+function apiChoice(): "live" | "local" | "relay" | null {
   if (TRACK_BUILD) return null; // T-4126: the track build has no account
+  if (RELAY !== null) return "relay";
   const q = new URLSearchParams(location.search).get("acct");
   try {
     if (q === "off") localStorage.removeItem(API_KEY);
@@ -75,11 +81,12 @@ function apiChoice(): "live" | "local" | null {
 }
 
 const CHOICE = apiChoice();
-const BASE = CHOICE === "live" ? "https://market.anita.garden/" : CHOICE === "local" ? "http://127.0.0.1:8083/" : "";
+const BASE = CHOICE === "relay" ? (RELAY || location.origin) + "/" : CHOICE === "live" ? "https://market.anita.garden/" : CHOICE === "local" ? "http://127.0.0.1:8083/" : "";
 // noritetsu's key where noritetsu talks to the same server (the live site, or local with local), so
 // a sign-in is shared; a localhost page on the live server keeps its own, so it never signs a
 // local noritetsu out with a token its server refuses.
-const AUTH_KEY = (CHOICE === "live") === !LOCAL ? "noritetsu.auth.v1" : "trainworld.auth.live.v1";
+// the relay's own page takes the sign-in its door page stored; a dev page on another port keeps its own
+const AUTH_KEY = CHOICE === "relay" ? (RELAY === "" ? "noritetsu.auth.v1" : "trainworld.auth.relay.v1") : (CHOICE === "live") === !LOCAL ? "noritetsu.auth.v1" : "trainworld.auth.live.v1";
 
 const lsGet = <T>(k: string): T | null => { try { return JSON.parse(localStorage.getItem(k) ?? "null") as T; } catch { return null; } };
 const lsSet = (k: string, v: unknown) => {

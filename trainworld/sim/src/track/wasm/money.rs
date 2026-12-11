@@ -208,6 +208,28 @@ impl TrackApi {
     pub fn line_run_factor(&self, line: u32) -> f64 {
         self.run_factor.get(line as usize).copied().unwrap_or(1.0)
     }
+    /// fork (dev): what a train, bus or boat of `line` costs to run a km, US$ at the world price list (before the
+    /// economy scale and the line's price factor): the rate `running_cost` charges its kind (a bus, minibus or
+    /// midibus, a boat, a tram, a high-speed or an ordinary train, its cars and its train type's multiple
+    /// counted). The app's per-line money (each line's bars, the regions) uses it, so a bus line is not charged a
+    /// train's rate. 0 for a line with no service.
+    pub fn line_run_rate(&self, line: u32) -> f64 {
+        let n = &self.w.net;
+        let Some(s) = self.w.svc.lines.get(line as usize) else { return 0.0 };
+        let (cars, run) = (s.cars as f64, n.line_type(line).run);
+        run * match fleet_kind(n, line as usize) {
+            0 => RUN_COST_TRAIN_KM + cars * RUN_COST_CAR_KM,
+            1 => HS_RUN_COST_TRAIN_KM + cars * HS_RUN_COST_CAR_KM,
+            2 => RUN_COST_BUS_KM,
+            7 => RUN_COST_MINIBUS_KM,
+            8 => RUN_COST_MIDIBUS_KM,
+            3 => RUN_COST_BOAT_KM,
+            5 => SMALL_RUN_COST_BOAT_KM,
+            6 => LARGE_RUN_COST_BOAT_KM,
+            4 => { let t = &TrackKind::Tram.spec().car; t.run_train_km + cars * t.run_car_km }
+            _ => 0.0,
+        }
+    }
     /// `running_cost` of the lines on one local time (`running_shifts`, T-309); NaN: every line.
     pub fn running_cost_in(&self, level: usize, shift: f64) -> f64 {
         // `level`: a row (high, medium, low), plus 3 for weekends

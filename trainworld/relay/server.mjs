@@ -1,13 +1,17 @@
 // A private co-op relay and lobby for trainsworld.
 //
 // - Nothing is visible without a session cookie: every unknown or unauthorised request answers a bare 404.
-// - Friends log in with an invite code (TW_INVITES="alice:code1,bob:code2"); the code names them.
+// - Friends log in with the name and password an administrator gave them (users.mjs); the admin page (admin.mjs) adds
+//   and removes users. The same sign-in is the game's account, which keeps each user's saved games (accounts.mjs,
+//   games.mjs), so they play from any browser.
 // - A game is a room. Its host (a browser tab) creates it over HTTP, then every member joins the room's WebSocket;
 //   the relay forwards each frame to every other member and stores nothing.
 // - The proxy in front (nginx/Caddy) sends /api and /ws here, and asks /api/auth before serving any game file.
 //
-// Settings (environment): PORT (8787), BIND (127.0.0.1), TW_INVITES, TW_SECRET (signs the cookie; random per start
-// if unset), TW_LOGIN_PATH (/login: make it a secret), TW_SECURE=1 (cookie only over https), TW_TRUST_PROXY=1 (take
+// Settings (environment): PORT (8787), BIND (127.0.0.1), TW_SECRET (signs the cookie; random per start
+// if unset), TW_LOGIN_PATH (/login: make it a secret), TW_ADMIN_PATH (the admin page, the login path + /admin),
+// TW_ADMIN_NAME and TW_ADMIN_PASSWORD (the first administrator, made when there is none), TW_DATA_DIR (users and
+// saved games, ./data), TW_QUOTA_MB and TW_MAX_GAMES (per user, 300 and 40), TW_SECURE=1 (cookie only over https), TW_TRUST_PROXY=1 (take
 // the client address from X-Forwarded-For), TW_ORIGINS (extra browser origins allowed to call the API, for a dev
 // page on another port), TW_GRACE_S (how long a room outlives its host's connection, 90). With TW_STATIC_DIR the
 // relay serves the built game and the cached game data too (files.mjs), so a router-only proxy needs one service.
@@ -16,10 +20,14 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { WebSocketServer } from "ws";
 import { serveGame } from "./files.mjs";
+import * as users from "./users.mjs";
+import { account, sessionOf } from "./accounts.mjs";
+import { admin, ADMIN_PAGE } from "./admin.mjs";
 
 const env = process.env;
 const PORT = Number(env.PORT ?? 8787), BIND = env.BIND ?? "127.0.0.1";
 const LOGIN_PATH = env.TW_LOGIN_PATH ?? "/login";
+const ADMIN_PATH = env.TW_ADMIN_PATH ?? LOGIN_PATH.replace(/\/+$/, "") + "/admin";
 const SECRET = env.TW_SECRET || crypto.randomBytes(32).toString("hex");
 const SECURE = env.TW_SECURE === "1", TRUST_PROXY = env.TW_TRUST_PROXY === "1";
 const ORIGINS = (env.TW_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -27,14 +35,9 @@ const GRACE_MS = Number(env.TW_GRACE_S ?? 90) * 1000;
 const COOKIE = "tw_session", COOKIE_S = 30 * 24 * 3600;
 const MAX_FRAME = 64 * 1024 * 1024;
 
-/** "alice:code1,bob:code2" -> [{name, code}] */
-const invites = (env.TW_INVITES ?? "").split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
-  const i = s.indexOf(":");
-  return i > 0 ? { name: s.slice(0, i), code: s.slice(i + 1) } : null;
-}).filter(Boolean);
-if (!invites.length) console.warn("TW_INVITES is empty: nobody can log in");
+users.ensureAdmin();
 
-// ---- sessions: a signed cookie, name + expiry ----
+// ---- sessions: a signed token (the cookie's value, or a Bearer header's), user + expiry + password version ----
 
 const b64 = (s) => Buffer.from(s).toString("base64url");
 const mac = (s) => crypto.createHmac("sha256", SECRET).update(s).digest("base64url");
@@ -42,22 +45,26 @@ const same = (a, b) => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
-function makeToken(name) {
-  const p = b64(JSON.stringify({ n: name, x: Date.now() + COOKIE_S * 1000 }));
+function makeToken(u) {
+  const p = b64(JSON.stringify({ u: u.id, v: u.tv, x: Date.now() + COOKIE_S * 1000 }));
   return p + "." + mac(p);
 }
+/** The user a token names while it is valid and its password is the one it was made with; else null. */
 function readToken(tok) {
   if (!tok) return null;
   const [p, m] = tok.split(".");
   if (!p || !m || !same(m, mac(p))) return null;
   try {
-    const o = JSON.parse(Buffer.from(p, "base64url").toString());
-    return o.x > Date.now() && invites.some((i) => i.name === o.n) ? o.n : null;
+    const o = JSON.parse(Buffer.from(p, "base64url").toString()), u = users.byId(o.u);
+    return o.x > Date.now() && u && u.tv === o.v ? u : null;
   } catch {
     return null;
   }
 }
+/** The signed-in user of a request: its Bearer token, else its session cookie. */
 function who(req) {
+  const a = String(req.headers.authorization ?? "");
+  if (a.startsWith("Bearer ")) return readToken(a.slice(7));
   const c = req.headers.cookie ?? "";
   for (const part of c.split(";")) {
     const [k, ...v] = part.trim().split("=");
@@ -65,6 +72,7 @@ function who(req) {
   }
   return null;
 }
+const cookieOf = (token) => `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${COOKIE_S}${SECURE ? "; Secure" : ""}`;
 const ipOf = (req) => (TRUST_PROXY && String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim()) || req.socket.remoteAddress || "?";
 
 // ---- failed logins: five misses block an address for ten minutes ----
@@ -98,7 +106,7 @@ const listing = () => [...rooms.values()].map((r) => ({
 
 // ---- http ----
 
-function readBody(req, max = 4096) {
+function readBody(req, max = 16384) {
   return new Promise((ok) => {
     let s = "";
     req.on("data", (d) => { s += d; if (s.length > max) { req.destroy(); ok(null); } });
@@ -118,8 +126,9 @@ function cors(req, res) {
   if (o && ORIGINS.includes(o)) {
     res.setHeader("access-control-allow-origin", o);
     res.setHeader("access-control-allow-credentials", "true");
-    res.setHeader("access-control-allow-headers", "content-type");
-    res.setHeader("access-control-allow-methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("access-control-allow-headers", "content-type,authorization");
+    res.setHeader("access-control-allow-methods", "GET,POST,PUT,DELETE,OPTIONS");
+    res.setHeader("access-control-expose-headers", "x-rev,x-saved-at");
     res.setHeader("vary", "origin");
   }
 }
@@ -128,9 +137,21 @@ const LOGIN_PAGE = `<!doctype html><meta charset=utf-8><meta name=viewport conte
 <style>body{font:16px system-ui;display:grid;place-items:center;min-height:100vh;margin:0;background:#f6f3ee;color:#222}
 form{display:grid;gap:10px;width:min(320px,86vw)}input,button{font:inherit;padding:10px;border:1px solid #bbb;border-radius:6px}
 button{background:#222;color:#fff;cursor:pointer}p{margin:0;min-height:1.2em;color:#a22}</style>
-<form id=f><input id=c type=password placeholder="Invite code" autocomplete=current-password autofocus><button>Enter</button><p id=m></p></form>
-<script>f.onsubmit=async e=>{e.preventDefault();m.textContent='';const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:c.value})});
-if(r.ok)location.href='/';else m.textContent=r.status===429?'Try again later.':'Not valid.'}</script>`;
+<form id=f><input id=n placeholder=Name autocomplete=username autofocus><input id=c type=password placeholder=Password autocomplete=current-password><button>Enter</button><p id=m></p></form>
+<script>f.onsubmit=async e=>{e.preventDefault();m.textContent='';const r=await fetch('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:n.value,password:c.value})});
+if(r.ok){const j=await r.json();try{localStorage.setItem('noritetsu.auth.v1',JSON.stringify({token:j.token,account:j.account}))}catch(e){}location.href='/'}else m.textContent=r.status===429?'Try again later.':'Not valid.'}</script>`;
+
+/** A sign-in by name and password (the door's and the game's account panel's): the session, and its cookie. */
+async function login(req, res) {
+  const ip = ipOf(req);
+  if (blocked(ip)) return json(res, 429, { error: "try again later" });
+  const b = await readBody(req);
+  const u = b && typeof b.password === "string" ? users.check(b.name ?? b.username, b.password) : null;
+  if (!u) { miss(ip); return json(res, 401, { error: "the name or the password is not right" }); }
+  const token = makeToken(u);
+  json(res, 200, { ...sessionOf(u, token), name: u.name }, { "set-cookie": cookieOf(token) });
+}
+const helpers = { user: who, json, notFound, readBody, login, makeToken };
 
 const server = http.createServer(async (req, res) => {
   cors(req, res);
@@ -140,19 +161,17 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(LOGIN_PAGE);
   }
-  if (req.method === "POST" && path === "/api/login") {
-    const ip = ipOf(req);
-    if (blocked(ip)) return json(res, 429, { error: "later" });
-    const b = await readBody(req);
-    const hit = b && typeof b.code === "string" ? invites.find((i) => same(i.code, b.code)) : null;
-    if (!hit) { miss(ip); return json(res, 401, { error: "no" }); }
-    const cookie = `${COOKIE}=${makeToken(hit.name)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${COOKIE_S}${SECURE ? "; Secure" : ""}`;
-    return json(res, 200, { name: hit.name }, { "set-cookie": cookie });
+  if (req.method === "GET" && path === ADMIN_PATH) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(ADMIN_PAGE);
   }
+  if (req.method === "POST" && path === "/api/login") return login(req, res);
   if (path === "/api/logout" && req.method === "POST") {
     return json(res, 200, {}, { "set-cookie": `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${SECURE ? "; Secure" : ""}` });
   }
-  const me = who(req);
+  if (await account(req, res, path, helpers)) return;
+  if (await admin(req, res, path, helpers)) return;
+  const me = who(req)?.name ?? null;
   // the proxy's auth_request: 204 for a friend, 401 for anyone else (the proxy turns that into its own 404)
   if (path === "/api/auth") { res.writeHead(me ? 204 : 401); return res.end(); }
   if (!me) return path === "/api/me" ? json(res, 401, { error: "login" }) : notFound(res);
@@ -201,7 +220,7 @@ server.on("upgrade", (req, socket, head) => {
     try { h = new URL(o).host; } catch { /* bad */ }
     if (h !== req.headers.host && !ORIGINS.includes(o)) return deny("403 Forbidden");
   }
-  const me = who(req);
+  const me = who(req)?.name ?? null;
   const r = rooms.get(url.searchParams.get("room") ?? "");
   const role = url.searchParams.get("role");
   if (!me || !r || (role !== "host" && role !== "guest") || (role === "host" && r.host !== me)) return deny("404 Not Found");
@@ -241,4 +260,4 @@ setInterval(() => {
   }
 }, 30000).unref();
 
-server.listen(PORT, BIND, () => console.log(`trainsworld relay on http://${BIND}:${PORT} (${invites.length} invites; the sign-in path is not logged)`));
+server.listen(PORT, BIND, () => console.log(`trainsworld relay on http://${BIND}:${PORT} (${users.count()} users; the sign-in and admin paths are not logged)`));

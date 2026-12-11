@@ -50,7 +50,7 @@ echo "== Copying the game to $TARGET/dist"
 
 if [ "$RELAY" = 1 ]; then
   echo "== Copying the relay to $TARGET/relay"
-  "${RSYNC[@]}" --exclude node_modules --exclude data-cache --exclude test.mjs \
+  "${RSYNC[@]}" --exclude node_modules --exclude data-cache --exclude data --exclude test.mjs \
     trainworld/relay/ "$TARGET/relay/"
   if [ "$DRY" = 0 ]; then
     echo "== Restarting the relay ($RESTART)"

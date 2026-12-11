@@ -11,7 +11,9 @@ services:
     build: ./relay
     restart: unless-stopped
     environment:
-      TW_INVITES: ${TW_INVITES}
+      TW_ADMIN_NAME: ${TW_ADMIN_NAME}
+      TW_ADMIN_PASSWORD: ${TW_ADMIN_PASSWORD}
+      TW_ADMIN_PATH: ${TW_ADMIN_PATH}
       TW_SECRET: ${TW_SECRET}
       TW_LOGIN_PATH: ${TW_LOGIN_PATH}
       TW_DATA_VERSION: ${TW_DATA_VERSION}
@@ -19,7 +21,8 @@ services:
       TW_TRUST_PROXY: "1"
     volumes:
       - ./dist:/app/dist:ro
-      - ./data-cache:/app/data-cache   # the container runs as uid 1000: chown 1000:1000 data-cache
+      - ./data-cache:/app/data-cache   # the container runs as uid 1000: chown 1000:1000 data-cache data
+      - ./data:/app/data               # the users and their saved games: back this folder up
     networks:
       - proxy
     labels:

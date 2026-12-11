@@ -1137,11 +1137,15 @@ fn a_minibus_line_has_its_own_fleet_price_and_running_cost() {
     let saved = a.save();
     assert!(a.load(&saved));
     assert!(a.bus_size(b) == MINIBUS_TYPE);
+    // the per-km rate the app's per-line money reads is the bus kind's, not a train's
+    assert!((a.line_run_rate(b) - RUN_COST_MINIBUS_KM).abs() < 1e-12, "{}", a.line_run_rate(b));
     // a midibus: its own fleet and price
     assert_eq!(a.set_bus_size(b, MIDIBUS_TYPE), 0, "{}", a.issues());
+    assert!((a.line_run_rate(b) - RUN_COST_MIDIBUS_KM).abs() < 1e-12);
     assert!(a.bus_size(b) == MIDIBUS_TYPE && a.fleet_midibus() > 0 && a.line_cap_scale(b) == MIDIBUS_RIDERS);
     assert!((a.w.svc.lines[b as usize].crush() - 80.0 * MIDIBUS_RIDERS).abs() < 1e-9);
     // back to buses: the buses it needs are bought, the minibuses stay as spares
     assert_eq!(a.set_bus_size(b, 0), 0, "{}", a.issues());
     assert!(a.bus_size(b) == 0 && a.fleet_bus() > 0 && a.fleet_minibus() == minis);
+    assert!((a.line_run_rate(b) - RUN_COST_BUS_KM).abs() < 1e-12);
 }

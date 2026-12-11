@@ -1,13 +1,15 @@
 # Private co-op relay
 
-A friends-only server for trainsworld: a login, a list of open games, and a relay that carries the co-op messages
-between browsers. It also serves the built game and the game's data, so one service is all a proxy has to route to.
+A friends-only server for trainsworld: a login with a name and password for each friend, saved games kept per user so
+they play from any browser, a list of open games, and a relay that carries the co-op messages between browsers. It also serves the built game and the game's data, so one service is all a proxy has to route to.
 Nothing is visible without a session: every other request answers a bare 404.
 
 ```
 browser ── https :443 ──> Traefik (or any proxy) ──> relay (one service, one port)
                                                        ├─ /<secret-login>          the sign-in page (public)
+                                                       ├─ /<secret-admin>          the admin page (an administrator signs in)
                                                        ├─ /api/*, /ws              lobby and relay (friends)
+                                                       ├─ /noritetsu/, /trainworld/  the game's account and saved games
                                                        ├─ /packs/, /noritetsu/     game data, fetched once and cached
                                                        └─ everything else          the built game
 ```
@@ -16,8 +18,21 @@ No port besides 443 is opened.
 
 ## What the relay does
 
-- `POST /api/login {code}` — an invite code names the friend (`TW_INVITES="alice:code1,bob:code2"`), a signed
-  HttpOnly cookie follows. Five wrong codes block an address for ten minutes.
+- `POST /api/login {name, password}` — a user the administrator made (below); a signed HttpOnly cookie follows, and the
+  sign-in page also hands the game the same session, so the game's account is signed in at once. Five wrong
+  passwords block an address for ten minutes.
+- **Users** are made, given a new password and deleted on the admin page (`TW_ADMIN_PATH`, by default the sign-in
+  path + `/admin`), which an administrator signs in to with their own name and password; it also shows how many
+  games and how much space each user's games take. Passwords are stored hashed (scrypt) in `TW_DATA_DIR/users.json`.
+  The first administrator is made when the server starts with no administrator: `TW_ADMIN_NAME` (admin) and
+  `TW_ADMIN_PASSWORD` (a random one is logged once when unset). Changing a password ends that user's old sessions;
+  deleting a user deletes their saved games. Users can change their own password in the game's account panel; there
+  is no sign-up, mail or account deleting there.
+- **Saved games** (`/trainworld/games...`, `games.mjs`, `accounts.mjs`): while signed in, the game keeps each of the
+  player's saves on the server as well (the game's own cloud-save code, `app/src/workers/cloud.ts`, which is also the
+  description of these routes), so they appear in any browser that signs in, with up to three older backups, a
+  picture and the conflict rules for two devices. Per user: `TW_MAX_GAMES` (40) games and `TW_QUOTA_MB` (300) MB. The
+  leaderboards, feedback and Community of the original server are not part of this: they answer as switched off.
 - `GET/POST /api/games`, `DELETE /api/games/:id` — the lobby. A game is a room; only its creator can be its host.
 - `/ws?room=ID&role=host|guest` — a room's WebSocket. Every frame goes to every other member; nothing is stored.
   A room goes when its host leaves, or stays away for `TW_GRACE_S` (90) seconds.
@@ -34,7 +49,10 @@ needs very little: a few MB when a guest joins (the saved game), then small mess
 
 | name | meaning |
 |---|---|
-| `TW_INVITES` | `name:code,name:code` — one per friend; remove one to revoke it |
+| `TW_ADMIN_NAME`, `TW_ADMIN_PASSWORD` | the first administrator, made when there is none (`admin`; a random password logged once) |
+| `TW_ADMIN_PATH` | the admin page's address, the sign-in path + `/admin` by default: make it a long secret too |
+| `TW_DATA_DIR` | the users and their saved games (`./data`); back it up, and keep it on a volume |
+| `TW_QUOTA_MB`, `TW_MAX_GAMES` | what one user's saved games may take (300) and how many games (40) |
 | `TW_SECRET` | signs the cookies; set it, or every restart signs everyone out |
 | `TW_LOGIN_PATH` | the sign-in page's address, `/login` by default: make it a long secret like `/x7k2p9q4` |
 | `TW_SECURE=1` | cookie only over https (set this behind https) |
@@ -49,25 +67,28 @@ needs very little: a few MB when a guest joins (the saved game), then small mess
 ## Try it locally
 
 ```bash
-cd trainworld/relay && npm install && npm test                 # 11 checks: login, hiding, rooms, relaying, files
+cd trainworld/relay && npm install && npm test                 # login, users, saved games, hiding, rooms, relaying, files
 cd ../app && npm run build                                      # wasm, type check, vite build -> app/dist
-cd ../relay && TW_INVITES="alice:a1,bob:b2" TW_SECRET=dev TW_LOGIN_PATH=/door-7391 TW_STATIC_DIR=../app/dist node server.mjs
+cd ../relay && TW_ADMIN_PASSWORD=admin-pass TW_SECRET=dev TW_LOGIN_PATH=/door-7391 TW_STATIC_DIR=../app/dist node server.mjs
 ```
 
-Open `http://localhost:8787/door-7391`, enter `a1`, you land in the game. Co-op button → Online → host a game; open
-the same address in a second tab and join it from the list.
+Open `http://localhost:8787/door-7391/admin`, sign in as `admin`, add a user, then open `http://localhost:8787/door-7391`,
+sign in as that user and you land in the game. Co-op button → Online → host a game; open the same address in a
+second tab and join it from the list. Saved games: build something, save, then sign in with the same user from
+another browser profile and the game is there.
 
 While developing the page with `npm run dev`, run the relay with `TW_ORIGINS=http://localhost:5173` and open
-the dev page with `?relay=http://localhost:8787` (the address is kept for the tab).
+the dev page with `?relay=http://localhost:8787` (the address is kept for the tab). Sign in through the game's account
+panel there (the sign-in page only signs in the relay's own site).
 
 ## Deploy with Traefik
 
-**The short way:** `scripts/make-deploy-bundle.sh --host trains.example.org --friends "alice,bob"` builds the game and writes
+**The short way:** `scripts/make-deploy-bundle.sh --host trains.example.org [--admin NAME]` builds the game and writes
 a folder (default `../trains-deploy`) with `compose.yml` (`trainworld/deploy/compose.yml`: Docker labels for Traefik's
 `proxy` network, `websecure` entrypoint and `myresolver` certificate resolver; change those names in the file if yours
-differ), the relay's code, the built game and a `.env` with random invite codes, cookie secret and secret sign-in path
+differ), the relay's code, the built game and a `.env` with a random administrator password, cookie secret and secret sign-in and admin paths
 (not printed; `--show-codes` prints them). Copy that folder to the server and run `docker compose up -d --build`; the
-folder's `INSTALL.txt` has the steps. Running the script again on the same folder updates the game and keeps the codes.
+folder's `INSTALL.txt` has the steps. Running the script again on the same folder updates the game and keeps the passwords, paths and users.
 The details below explain what is in it.
 
 1. **Build the game** on a machine with the toolchain: `cd trainworld/app && npm install && npm run build`, and copy
@@ -82,7 +103,8 @@ The details below explain what is in it.
        build: ./relay                 # a copy of trainworld/relay
        restart: unless-stopped
        environment:
-         TW_INVITES: "alice:CHANGE-ME,bob:CHANGE-ME"
+         TW_ADMIN_PASSWORD: "CHANGE-ME-LONG"      # the first administrator's (name: admin), made on the first start
+         TW_ADMIN_PATH: "/m3q8v1z6"
          TW_SECRET: "CHANGE-ME-LONG-RANDOM"
          TW_LOGIN_PATH: "/x7k2p9q4"
          TW_SECURE: "1"
@@ -90,7 +112,8 @@ The details below explain what is in it.
          TW_DATA_VERSION: "2026-11-18b"        # the line in trainworld/data-version.txt, for the build you deploy
        volumes:
          - ./dist:/app/dist:ro
-         - ./data-cache:/app/data-cache         # must be writable by uid 1000 (chown 1000:1000 data-cache)
+         - ./data-cache:/app/data-cache         # must be writable by uid 1000 (chown 1000:1000 data-cache data)
+         - ./data:/app/data                     # the users and their saved games
        networks: [traefik]                      # the network Traefik is on
        labels:
          - traefik.enable=true
@@ -103,8 +126,8 @@ The details below explain what is in it.
        external: true
    ```
 
-   Traefik forwards WebSockets without extra settings. Keep the codes and the secret out of the repository (an `.env`
-   file, or Docker secrets).
+   Traefik forwards WebSockets without extra settings. Keep the passwords and the secret out of the repository (an
+   `.env` file, or Docker secrets).
 
 3. **Without Docker** (relay as a systemd service, Traefik's file provider pointing at it):
 
@@ -116,8 +139,8 @@ The details below explain what is in it.
    [Service]
    WorkingDirectory=/opt/trains/relay
    ExecStart=/usr/bin/node server.mjs
-   EnvironmentFile=/opt/trains/relay.env        # mode 600: TW_INVITES, TW_SECRET, TW_LOGIN_PATH, ...
-   Environment=TW_STATIC_DIR=/opt/trains/dist TW_SECURE=1 TW_TRUST_PROXY=1 TW_DATA_CACHE=/var/lib/trains/data
+   EnvironmentFile=/opt/trains/relay.env        # mode 600: TW_ADMIN_PASSWORD, TW_SECRET, TW_LOGIN_PATH, ...
+   Environment=TW_STATIC_DIR=/opt/trains/dist TW_SECURE=1 TW_TRUST_PROXY=1 TW_DATA_CACHE=/var/lib/trains/data TW_DATA_DIR=/var/lib/trains/users
    Restart=on-failure
    User=www-data
    [Install]
@@ -144,7 +167,8 @@ The details below explain what is in it.
    LAN address), and a firewall rule should keep that port closed to the outside.
 
 A stranger who opens the subdomain gets a plain 404. A friend opens `https://trains.example.org/x7k2p9q4`, enters
-their code, and lands in the game with the Online section of the Co-op button already signed in.
+their name and password, and lands in the game with the Online section of the Co-op button and the account (saved
+games on every browser) already signed in. You add and remove them on `https://trains.example.org/m3q8v1z6`.
 
 ## Good to know
 

@@ -68,6 +68,7 @@ function SignInForms() {
   const [msg, setMsg] = useState("");
   const run = (f: () => Promise<unknown>) => { setMsg(""); f().catch((e) => setMsg(e.message)); };
   if (!cfg?.signIn) return <p>{t("accountPanel.unavailable")}</p>;
+  const managed = cfg.register === false; // fork: a private server whose administrator makes the accounts
   return <>
     {cfg.googleClientId && <GoogleButton onMsg={setMsg} onCredential={(credential) => { signIn("signin", { provider: "google", credential }).catch((e) => setMsg(e.message)); }} />}
     {cfg.dev && <form class="acct-row" onSubmit={(e) => { e.preventDefault(); const sub = val(e.currentTarget, "sub").trim(); if (sub) run(() => signIn("signin", { provider: "dev", sub })); }}>
@@ -90,7 +91,7 @@ function SignInForms() {
         <div class="acct-btns">
           {form === "register"
             ? <><button class="btn text acct-go" type="submit">{t("accountPanel.createAccount")}</button><button class="btn text" type="button" onClick={() => { setForm("login"); setMsg(""); }}>{t("accountPanel.signInInstead")}</button></>
-            : <><button class="btn text acct-go" type="submit">{t("accountPanel.signIn")}</button><button class="btn text" type="button" onClick={() => { setForm("register"); setMsg(""); }}>{t("accountPanel.createAccount")}</button><button class="btn text" type="button" onClick={() => { setForm("forgot"); setMsg(""); }}>{t("accountPanel.forgotPassword")}</button></>}
+            : <><button class="btn text acct-go" type="submit">{t("accountPanel.signIn")}</button>{!managed && <button class="btn text" type="button" onClick={() => { setForm("register"); setMsg(""); }}>{t("accountPanel.createAccount")}</button>}{!managed && <button class="btn text" type="button" onClick={() => { setForm("forgot"); setMsg(""); }}>{t("accountPanel.forgotPassword")}</button>}</>}
         </div>
       </form>)}
     {msg && <p class="acct-msg">{msg}</p>}
@@ -110,6 +111,7 @@ function SignedIn({ a }: { a: AccountView }) {
   const who = a.username ? tRich("accountPanel.signedInAs", { name: <b>{a.username}</b> }) : a.logins.includes("google") ? t("accountPanel.signedInGoogle") : t("accountPanel.signedIn");
   const setAccount = (account: AccountView) => { const s = session.peek(); if (s) storeSession({ token: s.token, account }); };
   const google = a.logins.includes("google");
+  const managed = accountConfig.value?.register === false; // fork: no mail, sign-up or deleting on a private server
   const saveEmail = (form: HTMLFormElement, email: string) => run(async () => setAccount((await api<{ account: AccountView }>("PUT", "noritetsu/email" + SITE, { email, password: val(form, "emailPassword") })).account));
   const remove = (proof: { password: string } | { credential: string }) => run(async () => { await deleteAccount(proof); accountOpen.value = false; });
   if (panel === "password") return <form class="acct-form" onSubmit={(e) => {
@@ -129,7 +131,8 @@ function SignedIn({ a }: { a: AccountView }) {
     <NameHidden />
     <FlagSetting />
     <MergeQuestion />
-    {password && <form class="acct-form acct-sec" onSubmit={(e) => { e.preventDefault(); saveEmail(e.currentTarget, val(e.currentTarget, "email").trim()); }}>
+    {password && managed && <div class="acct-btns acct-sec"><button class="btn text" type="button" onClick={() => { setPanel("password"); setMsg(""); }}>{t("accountPanel.changePassword")}</button></div>}
+    {password && !managed && <form class="acct-form acct-sec" onSubmit={(e) => { e.preventDefault(); saveEmail(e.currentTarget, val(e.currentTarget, "email").trim()); }}>
       <input name="email" type="email" placeholder={t("accountPanel.recoveryEmail")} aria-label={t("accountPanel.recoveryEmail")} autocomplete="email" defaultValue={a.pendingEmail || a.email || ""} key={a.pendingEmail || a.email} />
       <input name="emailPassword" type="password" placeholder={t("accountPanel.currentPassword")} aria-label={t("accountPanel.currentPassword")} autocomplete="current-password" />
       {a.pendingEmail ? <p class="small muted">{t("accountPanel.confirmEmail", { email: a.pendingEmail })}</p>
@@ -147,7 +150,7 @@ function SignedIn({ a }: { a: AccountView }) {
         signOut();
         accountOpen.value = false;
       }}>{t("accountPanel.signOut")}</button>
-      <button class="btn text danger" onClick={() => setPanel("delete")}>{t("accountPanel.deleteAccount")}</button>
+      {!managed && <button class="btn text danger" onClick={() => setPanel("delete")}>{t("accountPanel.deleteAccount")}</button>}
     </div>
     {panel === "delete" && <form class="callout bad acct-form" onSubmit={(e) => { e.preventDefault(); remove({ password: val(e.currentTarget, "deletePassword") }); }}>
       <p>{t("accountPanel.deleteQuestion")}</p>
